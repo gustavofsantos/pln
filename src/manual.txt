@@ -15,8 +15,9 @@ DESCRIPTION
     kept on screen as a header while the rest scrolls. It reads the file
     and never writes it.
 
-    It is modal, like vim. NORMAL mode reads commands, SEARCH mode reads
-    a search after / or ?, and COMMAND mode reads a command after :.
+    It is modal, like vim. NORMAL mode reads commands, VISUAL mode
+    selects cells, SEARCH mode reads a search after / or ?, and COMMAND
+    mode reads a command after :.
 
     `pln manual` prints this manual. Read it with a pager:
 
@@ -77,8 +78,9 @@ THE SCREEN
 
     Status line
         The mode, then the file name or the last message, then the keys
-        of a command being typed, the cell name, the row (12/340) and
-        the column (3/8). In SEARCH and COMMAND mode it is the line
+        of a command being typed, the size of the selection in VISUAL
+        mode (rows×columns), the cell name, the row (12/340) and the
+        column (3/8). In SEARCH and COMMAND mode it is the line
         being typed.
 
     Each column is as wide as its widest text, up to --max-width. Text
@@ -161,6 +163,14 @@ NORMAL MODE
     A field holding a tab, a line break or a double quote is quoted,
     with its quotes doubled.
 
+  Selecting
+    Ctrl-v  v              Start VISUAL BLOCK mode: select a rectangle of
+                           cells.
+    V                      Start VISUAL ROWS mode: select whole rows.
+    gv                     Select again what was selected last.
+
+    See VISUAL MODE.
+
   Other
     :                      Open COMMAND mode.
     q  ZZ  ZQ              Quit.
@@ -168,6 +178,48 @@ NORMAL MODE
     Ctrl-l                 Redraw the screen.
     Ctrl-c                 Drop the command being typed. It does not
                            quit; the status line says how to.
+
+VISUAL MODE
+    VISUAL mode selects cells to yank or to write to a file. The cell
+    where it started is one corner of the selection and the cursor is
+    the other; every motion, scroll and search of NORMAL mode moves the
+    cursor and so grows or shrinks the selection. Selected cells, and
+    their row numbers and column names, are highlighted, and the status
+    line shows the size of the selection.
+
+    There are two kinds:
+
+    VISUAL BLOCK (Ctrl-v, v)
+        The rectangle between the two corners: part of a column, several
+        columns, any block of cells.
+    VISUAL ROWS (V)
+        Every column of the rows between the two corners.
+
+    Ctrl-v  v  V           Switch to that kind; the kind already on
+                           leaves VISUAL mode.
+    Esc  Ctrl-c            Leave VISUAL mode.
+    y                      Yank the selection to the clipboard and leave
+                           VISUAL mode, the cursor on its first cell.
+                           Several cells are copied as tab-separated
+                           lines (see Yanking).
+    o  O                   Move the cursor to the opposite corner, to
+                           grow the selection the other way.
+    ic  ac                 Grow to whole columns: from the header to the
+                           last row, in the selected columns.
+    ir  ar                 Grow to whole rows, every column.
+    iw  aw                 Shrink to the cell under the cursor.
+    :                      Open COMMAND mode with '<,'> typed, which
+                           names the selection: :'<,'>w FILE writes it.
+
+    For example:
+
+        Ctrl-v ic y        Yank the whole cursor's column.
+        Ctrl-v 9j y        Yank ten cells of the column, down from here.
+        Ctrl-v 4j 2l y     Yank a block of five rows by three columns.
+        Ctrl-v } y         Yank down to the end of a block of data.
+        V G :w rest.csv    Write the rows from here to the end to a file.
+
+    Dragging the mouse with the left button also selects a block.
 
 SEARCH MODE
     / and ? open a line at the bottom of the screen. As you type, the
@@ -197,8 +249,17 @@ COMMAND MODE
 
     :N                     Go to row N.
     :$                     Go to the last row.
-    :q  :q!  :qa  :x  :wq  Quit. pln never writes the file.
+    :q  :q!  :qa  :x  :wq  Quit. pln never changes the file it shows.
     :noh  :nohlsearch      Hide the highlighting of the last search.
+    :w FILE                Write the last selection to FILE, as CSV;
+                           as tab-separated values when FILE ends in
+                           .tsv or .tab. Fields are quoted where needed.
+                           ~/ is the home folder. An existing FILE is
+                           not replaced.
+    :w! FILE               The same, replacing FILE if it exists.
+
+    :'<,'>w FILE, which : from VISUAL mode starts, is the same as
+    :w FILE.
 
 MOUSE
     Wheel                  Scroll three rows. The cursor stays on screen.
@@ -206,7 +267,9 @@ MOUSE
                            or a touchpad's sideways swipe does the same.
     Click                  Move the cursor to the cell. A click on a row
                            number or a column name moves to that row or
-                           column.
+                           column. A click ends a selection.
+    Drag                   Select the block of cells from where the
+                           button went down (VISUAL BLOCK mode).
 
     While pln has the mouse, the terminal's own text selection usually
     needs Shift held down.
@@ -242,6 +305,9 @@ EXAMPLES
 
     In a session: /error<Enter> finds the first cell holding "error",
     n goes to the next, yy copies its row, :q quits.
+
+    To pull out a column: move to it, Ctrl-v ic, then y to copy it or
+    :w column.csv to save it.
 
 GITMASTER
     The terminal companion of GitMaster can open CSV files in pln when

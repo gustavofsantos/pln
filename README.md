@@ -101,6 +101,25 @@ tab-separated lines, which paste into any spreadsheet.
 | `yir` / `yic` | the whole row / the whole column |
 | `y` + motion | from the cursor to where the motion goes: `yl`, `y$`, `y3j`, `yG`. Vertical motions take whole rows, as vim's linewise motions take whole lines. |
 
+### Selecting (Visual mode)
+
+`Ctrl-v` (or `v`) starts **VISUAL BLOCK** mode and `V` starts **VISUAL ROWS** mode. The cell
+where it started is one corner, the cursor the other, and every motion, scroll and search
+moves the cursor.
+
+| Keys | Does |
+|---|---|
+| `y` | yank the selection (tab-separated) and leave Visual mode |
+| `ic` / `ir` | grow to whole columns / whole rows |
+| `o` | go to the opposite corner |
+| `:w FILE`, `:w! FILE` | write the selection as CSV (TSV for `.tsv`); `!` replaces a file |
+| `gv` | select the last selection again |
+| `Esc` | leave Visual mode |
+| mouse drag | select a block |
+
+`Ctrl-v ic y` copies a whole column; `Ctrl-v 9j y` ten cells of one; `Ctrl-v 4j 2l y` a
+block; `V G :w rest.csv` writes the rows from the cursor to the end to a file.
+
 ### Other
 
 | Keys | Does |

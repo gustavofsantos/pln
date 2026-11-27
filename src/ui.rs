@@ -7,6 +7,7 @@ use ratatui::layout::{Position, Rect};
 use ratatui::style::{Color, Modifier, Style};
 
 use crate::app::{App, Hits, Mode, Viewport};
+use crate::keys::VisualKind;
 use crate::search::Query;
 use crate::sheet::column_name;
 use crate::wrap;
@@ -18,6 +19,8 @@ const ACTIVE_NAME: Style = Style::new().fg(Color::Yellow).add_modifier(Modifier:
 const CURSOR: Style = Style::new().add_modifier(Modifier::REVERSED);
 const MATCH: Style = Style::new().fg(Color::Black).bg(Color::Yellow);
 const STRIPE: Color = Color::Indexed(235);
+/// Selected cells in Visual mode.
+const SELECTED: Style = Style::new().fg(Color::White).bg(Color::Indexed(24));
 
 pub fn draw(frame: &mut Frame, app: &mut App) {
     let area = frame.area();
@@ -187,7 +190,10 @@ fn draw_column_names(buf: &mut Buffer, app: &App, columns: &[Placed], x: u16, y:
         let name = column_name(placed.column);
         let inner = usize::from(placed.width.saturating_sub(1));
         let text = format!("{name:^inner$}");
-        let style = if placed.column == app.cursor.1 {
+        let in_selection = app
+            .selection()
+            .is_some_and(|(_, c)| (c.0..=c.1).contains(&placed.column));
+        let style = if placed.column == app.cursor.1 || in_selection {
             ACTIVE_NAME
         } else {
             NAMES
@@ -232,11 +238,13 @@ fn draw_row(
         base = base.bg(STRIPE);
     }
     // Row number, on the first line of the row.
-    let number_style = if row == app.cursor.0 {
-        ACTIVE_NAME
-    } else {
-        NAMES
-    };
+    let selection = app.selection();
+    let number_style =
+        if row == app.cursor.0 || selection.is_some_and(|(r, _)| (r.0..=r.1).contains(&row)) {
+            ACTIVE_NAME
+        } else {
+            NAMES
+        };
     for line in 0..place.height {
         let y = place.y + line;
         let label = if line == 0 {
@@ -255,7 +263,15 @@ fn draw_row(
         let width = app.layout.width(column);
         let numeric = is_number(text);
         let is_cursor = (row, column) == app.cursor;
-        let style = if is_cursor { base.patch(CURSOR) } else { base };
+        let selected = selection
+            .is_some_and(|(r, c)| (r.0..=r.1).contains(&row) && (c.0..=c.1).contains(&column));
+        let style = if is_cursor {
+            base.patch(CURSOR)
+        } else if selected {
+            base.patch(SELECTED)
+        } else {
+            base
+        };
         let inner = usize::from(placed.width.saturating_sub(1));
         for line in 0..usize::from(place.height) {
             let y = place.y + u16::try_from(line).unwrap_or(u16::MAX);
@@ -316,21 +332,31 @@ fn draw_status(buf: &mut Buffer, app: &App, area: Rect) -> Option<Position> {
         Mode::CommandLine { input } => return Some(draw_input(buf, area, &format!(":{input}"))),
         Mode::Normal => {}
     }
-    let mode = format!(" {} ", app.mode.label());
+    let (label, color) = match app.visual.map(|v| v.kind) {
+        Some(VisualKind::Block) => ("VISUAL BLOCK", Color::Magenta),
+        Some(VisualKind::Rows) => ("VISUAL ROWS", Color::Magenta),
+        None => (app.mode.label(), Color::Green),
+    };
+    let mode = format!(" {label} ");
     buf.set_string(
         area.x,
         area.y,
         &mode,
         Style::new()
             .fg(Color::Black)
-            .bg(Color::Green)
+            .bg(color)
             .add_modifier(Modifier::BOLD),
     );
     let mut x = area.x + u16::try_from(mode.len()).unwrap_or(0) + 1;
 
     let (row, column) = app.cursor;
+    // The size of the selection, as rows × columns, in place of the cell's name.
+    let size = app
+        .selection()
+        .map(|(r, c)| format!("{}×{}  ", r.1 - r.0 + 1, c.1 - c.0 + 1))
+        .unwrap_or_default();
     let right = format!(
-        "{:>6}  {}{}  {}/{}  {}/{} ",
+        "{:>6}  {size}{}{}  {}/{}  {}/{} ",
         app.pending_keys(),
         column_name(column),
         row + 1,

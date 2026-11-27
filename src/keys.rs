@@ -118,6 +118,17 @@ pub enum Target {
     /// The operator twice (`yy`): the rows from the cursor down.
     Rows,
     Object(Object),
+    /// The cells selected in Visual mode.
+    Selection,
+}
+
+/// What Visual mode selects between the cell where it started and the cursor.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum VisualKind {
+    /// `v`, `Ctrl-v`: the rectangle of cells between the two corners.
+    Block,
+    /// `V`: whole rows.
+    Rows,
 }
 
 /// Moving the view without moving the data under it.
@@ -171,6 +182,16 @@ pub enum Command {
     Redraw,
     /// `Ctrl-g`: say where the cursor is.
     ShowPosition,
+    /// `v`, `Ctrl-v`, `V`: start Visual mode, or in Visual mode switch its kind (the same kind
+    /// again leaves it).
+    Visual(VisualKind),
+    /// `gv`: select again what was selected last.
+    Reselect,
+    /// Visual `o`, `O`: move the cursor to the other corner of the selection.
+    SwapCorner,
+    /// Visual `ir`/`ar`, `ic`/`ac`, `iw`/`aw`: grow the selection to whole rows, whole
+    /// columns, or shrink it to the cursor's cell.
+    SelectObject(Object),
 }
 
 /// What the keys typed so far make.
@@ -204,6 +225,21 @@ impl Parser {
         parse
     }
 
+    /// As `feed`, with the grammar of Visual mode: an operator acts on the selection at once,
+    /// `i`/`a` select an object, `o` swaps corners; motions and the rest are Normal mode's.
+    pub fn feed_visual(&mut self, key: Key) -> Parse {
+        if key == Key::Esc {
+            self.keys.clear();
+            return Parse::Invalid;
+        }
+        self.keys.push(key);
+        let parse = parse_visual(&self.keys);
+        if parse != Parse::Pending {
+            self.keys.clear();
+        }
+        parse
+    }
+
     /// The keys of the command being typed, for the status line.
     pub fn pending(&self) -> String {
         self.keys.iter().map(|k| k.label()).collect()
@@ -225,6 +261,36 @@ pub fn parse(keys: &[Key]) -> Parse {
         None => {}
     }
     simple(rest, count)
+}
+
+/// Parses a key sequence typed in Visual mode.
+pub fn parse_visual(keys: &[Key]) -> Parse {
+    let (count, rest) = take_count(keys);
+    let Some(&first) = rest.first() else {
+        return Parse::Pending;
+    };
+    if let Some(operator) = operator(first) {
+        return if rest.len() == 1 {
+            Parse::Done(Command::Operate {
+                operator,
+                target: Target::Selection,
+                count,
+            })
+        } else {
+            Parse::Invalid
+        };
+    }
+    match first {
+        Key::Char('o' | 'O') if rest.len() == 1 => Parse::Done(Command::SwapCorner),
+        Key::Char('i' | 'a') => match rest.get(1) {
+            None => Parse::Pending,
+            Some(&key) => match object(key) {
+                Some(object) if rest.len() == 2 => Parse::Done(Command::SelectObject(object)),
+                _ => Parse::Invalid,
+            },
+        },
+        _ => parse(keys),
+    }
 }
 
 fn parse_operator(operator: Operator, count: Option<usize>, rest: &[Key], key: Key) -> Parse {
@@ -368,6 +434,12 @@ fn simple(keys: &[Key], count: Option<usize>) -> Parse {
         Key::Char('#') => one(Command::SearchCellBackward),
         Key::Char(':') => one(Command::ExLine),
         Key::Char('q') => one(Command::Quit),
+        Key::Char('v') | Key::Ctrl('v') => one(Command::Visual(VisualKind::Block)),
+        Key::Char('V') => one(Command::Visual(VisualKind::Rows)),
+        Key::Char('g') => match keys.get(1) {
+            Some(Key::Char('v')) if keys.len() == 2 => Parse::Done(Command::Reselect),
+            _ => Parse::Invalid,
+        },
         Key::Char('z') => match keys.get(1) {
             None => Parse::Pending,
             Some(key) if keys.len() == 2 => match key {
@@ -461,6 +533,28 @@ mod tests {
         assert_eq!(parser.feed(Key::Char('j')), moved(Motion::Down, None));
         assert_eq!(run("yix"), Parse::Invalid);
         assert_eq!(run("gx"), Parse::Invalid);
+    }
+
+    #[test]
+    fn visual_mode_keys() {
+        assert_eq!(run("v"), Parse::Done(Command::Visual(VisualKind::Block)));
+        assert_eq!(
+            parse(&[Key::Ctrl('v')]),
+            Parse::Done(Command::Visual(VisualKind::Block))
+        );
+        assert_eq!(run("V"), Parse::Done(Command::Visual(VisualKind::Rows)));
+        assert_eq!(run("gv"), Parse::Done(Command::Reselect));
+        let visual = |text: &str| parse_visual(&keys(text));
+        assert_eq!(visual("y"), yank(Target::Selection, None));
+        assert_eq!(
+            visual("ic"),
+            Parse::Done(Command::SelectObject(Object::Column))
+        );
+        assert_eq!(visual("i"), Parse::Pending);
+        assert_eq!(visual("o"), Parse::Done(Command::SwapCorner));
+        assert_eq!(visual("3j"), moved(Motion::Down, Some(3)));
+        assert_eq!(visual("gg"), moved(Motion::FirstRow, None));
+        assert_eq!(visual("yy"), Parse::Invalid);
     }
 
     #[test]

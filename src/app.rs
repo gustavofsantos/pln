@@ -3,7 +3,9 @@
 
 use ratatui::crossterm::event::{KeyEvent, KeyModifiers, MouseButton, MouseEvent, MouseEventKind};
 
-use crate::keys::{Command, Key, Motion, Object, Operator, Parse, Parser, Scroll, Target};
+use crate::keys::{
+    Command, Key, Motion, Object, Operator, Parse, Parser, Scroll, Target, VisualKind,
+};
 use crate::layout::Layout;
 use crate::search::{self, Direction, Query};
 use crate::sheet::{Sheet, column_name};
@@ -22,6 +24,17 @@ pub enum Mode {
         input: String,
     },
 }
+
+/// A selection in Visual mode: its kind and the cell where it started. The cursor is the
+/// other corner.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Visual {
+    pub kind: VisualKind,
+    pub anchor: (usize, usize),
+}
+
+/// A rectangle of cells: (first, last) rows and (first, last) columns, inclusive.
+pub type Rect = ((usize, usize), (usize, usize));
 
 impl Mode {
     pub fn label(&self) -> &'static str {
@@ -97,6 +110,11 @@ pub struct App {
     pub quit: bool,
     parser: Parser,
     origin: Option<Origin>,
+    /// The selection while in Visual mode. Visual mode is Normal mode with a selection: a
+    /// search started from it comes back to it.
+    pub visual: Option<Visual>,
+    /// The last selection and the cursor with it, for `gv` and `:w`.
+    last_visual: Option<(Visual, (usize, usize))>,
 }
 
 impl App {
@@ -122,6 +140,8 @@ impl App {
             quit: false,
             parser: Parser::default(),
             origin: None,
+            visual: None,
+            last_visual: None,
         }
     }
 
@@ -163,6 +183,17 @@ impl App {
         }
         match self.mode.clone() {
             Mode::Normal => {
+                let pending = !self.parser.pending().is_empty();
+                if self.visual.is_some() {
+                    if matches!(key, Key::Esc | Key::Ctrl('c')) && !pending {
+                        self.leave_visual();
+                        return;
+                    }
+                    if let Parse::Done(command) = self.parser.feed_visual(key) {
+                        self.run(command);
+                    }
+                    return;
+                }
                 if key == Key::Ctrl('c') {
                     self.parser.feed(Key::Esc);
                     self.say("Type :q and press Enter to quit");
@@ -188,6 +219,10 @@ impl App {
             MouseEventKind::ScrollRight => self.scroll(Scroll::ColumnRight, Some(1)),
             MouseEventKind::ScrollLeft => self.scroll(Scroll::ColumnLeft, Some(1)),
             MouseEventKind::Down(MouseButton::Left) if self.mode == Mode::Normal => {
+                // A click ends a selection; a drag from here starts a new one.
+                if self.visual.is_some() {
+                    self.leave_visual();
+                }
                 let row = self
                     .hits
                     .rows
@@ -205,6 +240,34 @@ impl App {
                     self.ensure_visible();
                 } else if let Some(row) = row {
                     self.cursor.0 = row;
+                    self.ensure_visible();
+                }
+            }
+            MouseEventKind::Drag(MouseButton::Left) if self.mode == Mode::Normal => {
+                let row = self
+                    .hits
+                    .rows
+                    .iter()
+                    .find(|(_, y, h)| (*y..y + h).contains(&event.row))
+                    .map(|(row, _, _)| *row);
+                let column = self
+                    .hits
+                    .columns
+                    .iter()
+                    .find(|(_, x, w)| (*x..x + w).contains(&event.column))
+                    .map(|(column, _, _)| *column);
+                let cell = (
+                    row.unwrap_or(self.cursor.0),
+                    column.unwrap_or(self.cursor.1),
+                );
+                if cell != self.cursor && self.visual.is_none() {
+                    self.visual = Some(Visual {
+                        kind: VisualKind::Block,
+                        anchor: self.cursor,
+                    });
+                }
+                if self.visual.is_some() {
+                    self.cursor = cell;
                     self.ensure_visible();
                 }
             }
@@ -315,7 +378,16 @@ impl App {
 
     /// Runs an Ex command typed after `:`.
     pub fn ex(&mut self, line: &str) {
+        // `'<,'>` names the last selection, as in vim; the commands that take one use it
+        // anyway, so it may be left out.
+        let line = line.strip_prefix("'<,'>").unwrap_or(line).trim();
         if line.is_empty() {
+            return;
+        }
+        if let Some((command, path)) = line.split_once(char::is_whitespace)
+            && matches!(command, "w" | "w!" | "write" | "write!")
+        {
+            self.write_selection(path.trim(), command.ends_with('!'));
             return;
         }
         if let Ok(number) = line.parse::<usize>() {
@@ -326,6 +398,7 @@ impl App {
             "q" | "q!" | "qa" | "qa!" | "quit" | "x" | "wq" => self.quit = true,
             "noh" | "nohl" | "nohlsearch" => self.highlight = false,
             "$" => self.go_to_row(self.sheet.rows()),
+            "w" | "w!" | "write" => self.error("Name a file: :w FILE writes the selected cells"),
             other => self.error(format!("Not a command: {other}")),
         }
     }
@@ -351,12 +424,62 @@ impl App {
             Command::SearchCellForward => self.search_cell(Direction::Forward),
             Command::SearchCellBackward => self.search_cell(Direction::Backward),
             Command::ExLine => {
-                self.mode = Mode::CommandLine {
-                    input: String::new(),
-                }
+                let input = if self.visual.is_some() {
+                    self.leave_visual();
+                    "'<,'>".to_owned()
+                } else {
+                    String::new()
+                };
+                self.mode = Mode::CommandLine { input }
             }
             Command::Quit => self.quit = true,
             Command::Redraw => self.redraw = true,
+            Command::Visual(kind) => match self.visual {
+                Some(visual) if visual.kind == kind => self.leave_visual(),
+                Some(visual) => self.visual = Some(Visual { kind, ..visual }),
+                None => {
+                    self.visual = Some(Visual {
+                        kind,
+                        anchor: self.cursor,
+                    });
+                }
+            },
+            Command::Reselect => match self.last_visual {
+                Some((visual, cursor)) => {
+                    let (rows, columns) = (self.last_row(), self.last_column());
+                    let clamp = |(r, c): (usize, usize)| (r.min(rows), c.min(columns));
+                    self.visual = Some(Visual {
+                        anchor: clamp(visual.anchor),
+                        ..visual
+                    });
+                    self.cursor = clamp(cursor);
+                    self.ensure_visible();
+                }
+                None => self.error("Nothing was selected yet"),
+            },
+            Command::SwapCorner => {
+                if let Some(visual) = &mut self.visual {
+                    std::mem::swap(&mut visual.anchor, &mut self.cursor);
+                    self.ensure_visible();
+                }
+            }
+            Command::SelectObject(object) => {
+                let (last_row, last_column) = (self.last_row(), self.last_column());
+                if let Some(visual) = &mut self.visual {
+                    match object {
+                        Object::Column => {
+                            visual.anchor.0 = 0;
+                            self.cursor.0 = last_row;
+                        }
+                        Object::Row => {
+                            visual.anchor.1 = 0;
+                            self.cursor.1 = last_column;
+                        }
+                        Object::Cell => visual.anchor = self.cursor,
+                    }
+                    self.ensure_visible();
+                }
+            }
             Command::ShowPosition => {
                 let text = format!(
                     "\"{}\" {} rows, {} columns -- {}{}",
@@ -505,6 +628,16 @@ impl App {
             Target::Object(Object::Cell) => ((row, row), (column, column)),
             Target::Object(Object::Row) => ((row, row), (0, self.last_column())),
             Target::Object(Object::Column) => ((0, self.last_row()), (column, column)),
+            Target::Selection => {
+                let Some(selection) = self.selection() else {
+                    return;
+                };
+                // As in vim, the operator ends Visual mode at the selection's first cell.
+                self.leave_visual();
+                self.cursor = (selection.0.0, selection.1.0);
+                self.ensure_visible();
+                selection
+            }
             Target::Motion(motion) => {
                 let Some(to) = self.motion_target(motion, count) else {
                     return;
@@ -524,6 +657,65 @@ impl App {
                 self.clipboard = Some(text);
                 self.say(format!("Yanked {what}"));
             }
+        }
+    }
+
+    /// The cells selected in Visual mode.
+    pub fn selection(&self) -> Option<Rect> {
+        Some(selected(self.visual?, self.cursor, self.last_column()))
+    }
+
+    /// Ends Visual mode, remembering the selection for `gv` and `:w`.
+    fn leave_visual(&mut self) {
+        if let Some(visual) = self.visual.take() {
+            self.last_visual = Some((visual, self.cursor));
+        }
+    }
+
+    /// The rectangle of the last selection.
+    fn last_selection(&self) -> Option<Rect> {
+        let (visual, cursor) = self.last_visual?;
+        Some(selected(visual, cursor, self.last_column()))
+    }
+
+    /// `:w FILE`: writes the last selection as CSV, or tab-separated values for `.tsv` and
+    /// `.tab`. An existing file is replaced only with `!`.
+    fn write_selection(&mut self, path: &str, force: bool) {
+        let Some((rows, columns)) = self.last_selection() else {
+            self.error("Nothing selected: select cells with v, V or Ctrl-v, then :w FILE");
+            return;
+        };
+        let path = match path.strip_prefix("~/") {
+            Some(rest) => std::env::var_os("HOME").map_or_else(
+                || std::path::PathBuf::from(path),
+                |home| std::path::Path::new(&home).join(rest),
+            ),
+            None => std::path::PathBuf::from(path),
+        };
+        if path.exists() && !force {
+            self.error(format!("{} exists: :w! FILE replaces it", path.display()));
+            return;
+        }
+        let tab = path
+            .extension()
+            .and_then(|e| e.to_str())
+            .is_some_and(|e| e.eq_ignore_ascii_case("tsv") || e.eq_ignore_ascii_case("tab"));
+        let result = (|| -> Result<(), csv::Error> {
+            let mut writer = csv::WriterBuilder::new()
+                .delimiter(if tab { b'\t' } else { b',' })
+                .from_path(&path)?;
+            for row in rows.0..=rows.1 {
+                writer.write_record((columns.0..=columns.1).map(|c| self.sheet.cell(row, c)))?;
+            }
+            writer.flush()?;
+            Ok(())
+        })();
+        match result {
+            Ok(()) => {
+                let what = describe(rows, columns);
+                self.say(format!("Wrote {what} to {}", path.display()));
+            }
+            Err(error) => self.error(format!("Cannot write {}: {error}", path.display())),
         }
     }
 
@@ -746,6 +938,17 @@ impl App {
     }
 }
 
+/// The rectangle between a selection's anchor and `cursor`.
+fn selected(visual: Visual, cursor: (usize, usize), last_column: usize) -> Rect {
+    let (anchor, kind) = (visual.anchor, visual.kind);
+    let rows = (anchor.0.min(cursor.0), anchor.0.max(cursor.0));
+    let columns = match kind {
+        VisualKind::Rows => (0, last_column),
+        VisualKind::Block => (anchor.1.min(cursor.1), anchor.1.max(cursor.1)),
+    };
+    (rows, columns)
+}
+
 /// Vertical motions cover whole rows, as vim's linewise motions cover whole lines.
 fn linewise(motion: Motion) -> bool {
     matches!(
@@ -956,6 +1159,131 @@ mod tests {
         assert!(!app.quit);
         press(&mut app, ":q\n");
         assert!(app.quit);
+    }
+
+    #[test]
+    fn ctrl_v_selects_a_block_and_y_yanks_it() {
+        let mut app = app_with(6, 4, true);
+        ctrl(&mut app, 'v');
+        assert!(app.visual.is_some());
+        press(&mut app, "2jl");
+        assert_eq!(app.selection(), Some(((1, 3), (0, 1))));
+        press(&mut app, "y");
+        assert_eq!(
+            app.clipboard.take().as_deref(),
+            Some("r1c0\tr1c1\nr2c0\tr2c1\nr3c0\tr3c1\n")
+        );
+        assert!(app.visual.is_none());
+        assert_eq!(app.cursor, (1, 0));
+    }
+
+    #[test]
+    fn a_whole_column_or_part_of_one() {
+        let mut app = app_with(6, 4, true);
+        press(&mut app, "l");
+        ctrl(&mut app, 'v');
+        press(&mut app, "ic");
+        assert_eq!(app.selection(), Some(((0, 5), (1, 1))));
+        press(&mut app, "y");
+        assert_eq!(app.clipboard.take().unwrap().lines().count(), 6);
+
+        press(&mut app, "3G");
+        ctrl(&mut app, 'v');
+        press(&mut app, "2j");
+        assert_eq!(app.selection(), Some(((2, 4), (1, 1))));
+    }
+
+    #[test]
+    fn v_rows_corners_and_leaving() {
+        let mut app = app_with(6, 4, false);
+        press(&mut app, "lV");
+        press(&mut app, "j");
+        assert_eq!(app.selection(), Some(((0, 1), (0, 3))));
+        // The same key again leaves; another kind switches.
+        press(&mut app, "v");
+        assert_eq!(app.selection(), Some(((0, 1), (1, 1))));
+        press(&mut app, "l");
+        press(&mut app, "o");
+        assert_eq!(app.cursor, (0, 1));
+        assert_eq!(app.selection(), Some(((0, 1), (1, 2))));
+        press(&mut app, "ir");
+        assert_eq!(app.selection(), Some(((0, 1), (0, 3))));
+        press(&mut app, "\u{1b}");
+        assert!(app.visual.is_none());
+        press(&mut app, "gv");
+        assert_eq!(app.selection(), Some(((0, 1), (0, 3))));
+        press(&mut app, "v");
+        assert!(app.visual.is_none());
+    }
+
+    #[test]
+    fn a_search_from_visual_mode_extends_the_selection() {
+        let mut app = app_with(10, 3, false);
+        press(&mut app, "v/r5c2\n");
+        assert_eq!(app.selection(), Some(((0, 5), (0, 2))));
+    }
+
+    #[test]
+    fn w_writes_the_selection_to_a_file() {
+        let dir = std::env::temp_dir().join(format!("pln-test-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("out.csv");
+        let _ = std::fs::remove_file(&file);
+        let mut app = app_with(5, 3, true);
+        press(&mut app, ":w x.csv\n");
+        assert!(app.message.as_ref().unwrap().error, "nothing selected yet");
+
+        press(&mut app, "vjl:");
+        assert_eq!(
+            app.mode,
+            Mode::CommandLine {
+                input: "'<,'>".into()
+            }
+        );
+        press(&mut app, &format!("w {}\n", file.display()));
+        assert_eq!(
+            std::fs::read_to_string(&file).unwrap(),
+            "r1c0,r1c1\nr2c0,r2c1\n"
+        );
+
+        press(&mut app, &format!(":w {}\n", file.display()));
+        assert!(
+            app.message.as_ref().unwrap().error,
+            "no replacing without !"
+        );
+        press(&mut app, "Vy");
+        press(&mut app, &format!(":w! {}\n", file.display()));
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), "r2c0,r2c1,r2c2\n");
+
+        let tsv = dir.join("out.tsv");
+        let _ = std::fs::remove_file(&tsv);
+        press(&mut app, &format!(":w {}\n", tsv.display()));
+        assert_eq!(std::fs::read_to_string(&tsv).unwrap(), "r2c0\tr2c1\tr2c2\n");
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn dragging_the_mouse_selects() {
+        let mut app = app_with(6, 3, false);
+        app.hits = Hits {
+            rows: (0..6)
+                .map(|r| (r, u16::try_from(r).unwrap() + 3, 1))
+                .collect(),
+            columns: (0..3)
+                .map(|c| (c, u16::try_from(c).unwrap() * 8 + 5, 8))
+                .collect(),
+        };
+        let at = |kind, column, row| MouseEvent {
+            kind,
+            column,
+            row,
+            modifiers: KeyModifiers::NONE,
+        };
+        app.mouse(at(MouseEventKind::Down(MouseButton::Left), 6, 3));
+        app.mouse(at(MouseEventKind::Drag(MouseButton::Left), 14, 5));
+        assert_eq!(app.selection(), Some(((0, 2), (0, 1))));
+        app.mouse(at(MouseEventKind::Down(MouseButton::Left), 6, 3));
+        assert!(app.visual.is_none());
     }
 
     #[test]
