@@ -24,8 +24,17 @@ cell under the cursor and its whole text.
 ## Install
 
 ```sh
-cargo install --path .
+make install                 # ~/.cargo/bin/pln
+make install PREFIX=~/.local # ~/.local/bin/pln
+make uninstall               # same PREFIX as the install
 ```
+
+`make install` builds a release binary with `cargo install --locked` and puts it in
+`$PREFIX/bin`. Without `PREFIX`, cargo's own install root applies: `$CARGO_INSTALL_ROOT`,
+else `~/.cargo`.
+
+Other targets: `make build`, `make run ARGS="data.csv"`, `make test`, `make lint`,
+`make fmt`, `make check` (lint and tests, what CI runs) and `make clean`.
 
 ## Options
 
@@ -122,8 +131,7 @@ an `Object` variant and a case in `keys::object`. New modes (Visual, say) are `M
 with their own key handler in `App::key`.
 
 ```sh
-cargo test
-cargo clippy --all-targets -- -D warnings
+make check
 ```
 
 ## License
