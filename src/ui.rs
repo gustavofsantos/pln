@@ -50,7 +50,7 @@ pub fn draw(frame: &mut Frame, app: &mut App) {
     let query = app.highlighted_query();
     let buf = frame.buffer_mut();
 
-    draw_cell_bar(buf, app, Rect { height: 1, ..area });
+    draw_cell_bar(buf, app, Rect { height: 1, ..area }, gutter);
     draw_column_names(buf, app, &columns, area.x, area.y + 1, gutter);
 
     let mut y = area.y + 2;
@@ -137,18 +137,27 @@ fn place_columns(app: &App, start: u16, right: u16) -> Vec<Placed> {
     out
 }
 
+/// The width of the row numbers' column, grid line included. The cell bar's name sits in the
+/// same width, so it is wide enough for the longest name (`ZZ999`), and the grid line of the
+/// cell bar lines up with the one of the rows.
 fn gutter_width(app: &App) -> u16 {
     let digits = app.sheet.rows().max(1).to_string().len();
-    u16::try_from(digits + 3).unwrap_or(u16::MAX)
+    let letters = column_name(app.sheet.columns().saturating_sub(1)).len();
+    u16::try_from(letters + digits + 3).unwrap_or(u16::MAX)
 }
 
 /// The cursor's cell name and its text, newlines shown as `↵`.
-fn draw_cell_bar(buf: &mut Buffer, app: &App, area: Rect) {
+fn draw_cell_bar(buf: &mut Buffer, app: &App, area: Rect, gutter: u16) {
     let (row, column) = app.cursor;
-    let name = format!(" {}{} ", column_name(column), row + 1);
+    // Right-aligned, as the row numbers under it are.
+    let inner = usize::from(gutter - 3);
+    let name = format!(
+        " {:>inner$} ",
+        format!("{}{}", column_name(column), row + 1)
+    );
     buf.set_style(area, Style::new().bg(STRIPE));
     buf.set_string(area.x, area.y, &name, ACTIVE_NAME.bg(STRIPE));
-    let x = area.x + u16::try_from(wrap::width(&name)).unwrap_or(0);
+    let x = area.x + gutter - 1;
     buf.set_string(x, area.y, "│ ", GRID.bg(STRIPE));
     let text: String = app
         .sheet
@@ -456,6 +465,19 @@ mod tests {
         assert!(app.left > 0);
         let hits: Vec<usize> = app.hits.columns.iter().map(|c| c.0).collect();
         assert!(hits.contains(&5), "{hits:?}");
+    }
+
+    #[test]
+    fn the_cell_bar_lines_up_with_the_row_numbers() {
+        let csv: String = std::iter::once("a,b\n".to_owned())
+            .chain((0..150).map(|i| format!("{i},x\n")))
+            .collect();
+        let (lines, _) = screen(&csv, 40, 8, Limits::default());
+        let bar = |line: &String| line.chars().position(|c| c == '│' || c == '┼');
+        assert_eq!(bar(&lines[0]), bar(&lines[1]), "{lines:#?}");
+        assert_eq!(bar(&lines[0]), bar(&lines[2]), "{lines:#?}");
+        assert_eq!(bar(&lines[0]), bar(&lines[3]), "{lines:#?}");
+        assert!(lines[0].contains("A2 │"), "{lines:#?}");
     }
 
     #[test]
