@@ -115,6 +115,9 @@ pub struct App {
     pub visual: Option<Visual>,
     /// The last selection and the cursor with it, for `gv` and `:w`.
     last_visual: Option<(Visual, (usize, usize))>,
+    /// The summary of the last selection measured, kept while the selection does not change:
+    /// a whole column of a large file is read once, not on every draw.
+    summary: std::cell::RefCell<Option<(Rect, crate::number::Summary)>>,
 }
 
 impl App {
@@ -142,6 +145,7 @@ impl App {
             origin: None,
             visual: None,
             last_visual: None,
+            summary: std::cell::RefCell::new(None),
         }
     }
 
@@ -663,6 +667,31 @@ impl App {
     /// The cells selected in Visual mode.
     pub fn selection(&self) -> Option<Rect> {
         Some(selected(self.visual?, self.cursor, self.last_column()))
+    }
+
+    /// The sum of the selected cells when every one is a number or empty, else how many hold
+    /// something, as spreadsheets show on their status bar. The frozen header row is left
+    /// out, so selecting a whole column sums its values, not its title.
+    pub fn selection_summary(&self) -> Option<crate::number::Summary> {
+        let rect = self.selection()?;
+        if let Some((cached, summary)) = *self.summary.borrow()
+            && cached == rect
+        {
+            return Some(summary);
+        }
+        let ((first_row, last_row), (first_column, last_column)) = rect;
+        let first_row = first_row.max(self.first_body_row());
+        let cells = (first_row..=last_row).flat_map(|row| {
+            (first_column..=last_column).map(move |column| self.sheet.cell(row, column))
+        });
+        let summary = if first_row > last_row {
+            // Only the header is selected.
+            crate::number::Summary::Count(0)
+        } else {
+            crate::number::Summary::of(cells)
+        };
+        *self.summary.borrow_mut() = Some((rect, summary));
+        Some(summary)
     }
 
     /// Ends Visual mode, remembering the selection for `gv` and `:w`.
@@ -1284,6 +1313,28 @@ mod tests {
         assert_eq!(app.selection(), Some(((0, 2), (0, 1))));
         app.mouse(at(MouseEventKind::Down(MouseButton::Left), 6, 3));
         assert!(app.visual.is_none());
+    }
+
+    #[test]
+    fn the_selection_is_summed_or_counted_without_the_header() {
+        let sheet =
+            Sheet::parse(b"item,amount,note\na,10,x\nb,,y\nc,2.5,\nd,-1,z\n", b',').unwrap();
+        let layout = Layout::new(&sheet, Limits::default());
+        let mut app = App::new(sheet, layout, "t.csv".into(), true);
+        app.viewport = Viewport {
+            height: 10,
+            width: 40,
+        };
+        assert_eq!(app.selection_summary(), None);
+        press(&mut app, "l");
+        ctrl(&mut app, 'v');
+        press(&mut app, "ic");
+        assert_eq!(app.selection_summary().unwrap().label(), "Sum: 11.5");
+        press(&mut app, "l");
+        assert_eq!(app.selection_summary().unwrap().label(), "Count: 6");
+        press(&mut app, "\u{1b}gg");
+        ctrl(&mut app, 'v');
+        assert_eq!(app.selection_summary().unwrap().label(), "Count: 0");
     }
 
     #[test]

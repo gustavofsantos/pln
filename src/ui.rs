@@ -310,14 +310,7 @@ fn draw_row(
 
 /// A number as a spreadsheet reads one: right-aligned in its cell.
 fn is_number(text: &str) -> bool {
-    let text = text.trim();
-    !text.is_empty()
-        && text.chars().any(|c| c.is_ascii_digit())
-        && text
-            .trim_start_matches(['-', '+'])
-            .trim_end_matches('%')
-            .chars()
-            .all(|c| c.is_ascii_digit() || matches!(c, '.' | ',' | 'e' | 'E' | '_' | '-' | '+'))
+    crate::number::parse(text).is_some()
 }
 
 /// The status line; in Search and Command mode it is the line being typed, and the returned
@@ -355,8 +348,12 @@ fn draw_status(buf: &mut Buffer, app: &App, area: Rect) -> Option<Position> {
         .selection()
         .map(|(r, c)| format!("{}×{}  ", r.1 - r.0 + 1, c.1 - c.0 + 1))
         .unwrap_or_default();
+    let summary = app
+        .selection_summary()
+        .map(|summary| format!("{}  ", summary.label()))
+        .unwrap_or_default();
     let right = format!(
-        "{:>6}  {size}{}{}  {}/{}  {}/{} ",
+        "{:>6}  {summary}{size}{}{}  {}/{}  {}/{} ",
         app.pending_keys(),
         column_name(column),
         row + 1,
@@ -380,6 +377,17 @@ fn draw_status(buf: &mut Buffer, app: &App, area: Rect) -> Option<Position> {
     buf.set_stringn(x, area.y, wrap::truncate(&text, room), room, style);
     x = right_x;
     buf.set_string(x, area.y, &right, NAMES);
+    // The sum or count stands out from the rest of the line.
+    if !summary.is_empty() {
+        let before = format!("{:>6}  ", app.pending_keys());
+        let at = x + u16::try_from(wrap::width(&before)).unwrap_or(0);
+        buf.set_string(
+            at,
+            area.y,
+            summary.trim_end(),
+            Style::new().fg(Color::Reset).add_modifier(Modifier::BOLD),
+        );
+    }
     None
 }
 

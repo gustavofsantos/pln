@@ -117,6 +117,11 @@ moves the cursor.
 | `Esc` | leave Visual mode |
 | mouse drag | select a block |
 
+While cells are selected the status line shows their **sum** (`Sum: 1,234.50`) when every
+cell is a number or empty (empty counts as zero), or else how many cells are not empty
+(`Count: 12`), as spreadsheets do. The frozen header is left out. Numbers may use `1,234.56`
+or `1.234,56`, a currency symbol (`R$`, `$`, `€`, `£`) and `%`; see `pln manual`.
+
 `Ctrl-v ic y` copies a whole column; `Ctrl-v 9j y` ten cells of one; `Ctrl-v 4j 2l y` a
 block; `V G :w rest.csv` writes the rows from the cursor to the end to a file.
 
@@ -138,6 +143,7 @@ block; `V G :w rest.csv` writes the rows from the cursor to the end to a file.
 | `keys.rs` | The Normal mode grammar: `[count] command`, `[count] operator [count] motion`, `operator operator`, `operator i/a object`. |
 | `app.rs` | The state (mode, cursor, scroll, search) and what each command does to it. No terminal. |
 | `search.rs` | Matching and finding text. |
+| `number.rs` | Reading numbers in cells; the sum or count of a selection. |
 | `ui.rs` | Drawing with ratatui. |
 | `main.rs` | Arguments, the terminal and the event loop. |
 | `manual.txt` | The manual `pln manual` prints. Keep it in step with the keys. |

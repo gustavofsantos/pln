@@ -3,6 +3,7 @@
 mod app;
 mod keys;
 mod layout;
+mod number;
 mod search;
 mod sheet;
 mod ui;

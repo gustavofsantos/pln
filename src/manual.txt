@@ -78,10 +78,10 @@ THE SCREEN
 
     Status line
         The mode, then the file name or the last message, then the keys
-        of a command being typed, the size of the selection in VISUAL
-        mode (rows×columns), the cell name, the row (12/340) and the
-        column (3/8). In SEARCH and COMMAND mode it is the line
-        being typed.
+        of a command being typed, in VISUAL mode the sum or count of
+        the selection and its size (rows×columns), the cell name, the
+        row (12/340) and the column (3/8). In SEARCH and COMMAND mode
+        it is the line being typed.
 
     Each column is as wide as its widest text, up to --max-width. Text
     wider than that wraps onto more lines, breaking between words; a word
@@ -220,6 +220,29 @@ VISUAL MODE
         V G :w rest.csv    Write the rows from here to the end to a file.
 
     Dragging the mouse with the left button also selects a block.
+
+  Sum and count
+    While cells are selected, the status line sums them, as the status
+    bar of a spreadsheet does:
+
+    Sum: 1,234.50          Every selected cell is a number or empty.
+                           Empty cells count as zero. The sum has as
+                           many decimals as the number with the most.
+    Count: 12              Some cell holds text that is not a number:
+                           the number of cells that are not empty.
+
+    The header row kept on screen is not summed or counted, so Ctrl-v ic
+    on a column of amounts gives their total.
+
+    A number may have a sign, a currency symbol (R$ $ € £), separators
+    between thousands, decimals, an exponent (1e3) and a %, which
+    divides it by 100. Both ways of writing decimals are read: with both
+    . and , the last one separates the decimals (1,234.56 and 1.234,56);
+    with only one, it separates thousands when it splits the digits in
+    groups of three, as in 1,234 or 1.234.567, and decimals otherwise,
+    as in 3,5 or 1.5. A lone 1.234 is one point two three four. Dates
+    such as 2026-08-17 are text. Cells holding a number are aligned to
+    the right.
 
 SEARCH MODE
     / and ? open a line at the bottom of the screen. As you type, the
