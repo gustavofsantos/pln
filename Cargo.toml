@@ -1,0 +1,25 @@
+[package]
+name = "pln"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.88"
+description = "A modal, vim-like spreadsheet viewer for the terminal"
+license = "MIT"
+readme = "README.md"
+
+[dependencies]
+# crossterm is used through `ratatui::crossterm`, so both always agree on its version.
+ratatui = { version = "0.30", default-features = false, features = ["crossterm"] }
+csv = "1"
+unicode-width = "0.2"
+
+[lints.clippy]
+pedantic = { level = "warn", priority = -1 }
+must_use_candidate = "allow"
+module_name_repetitions = "allow"
+missing_errors_doc = "allow"
+missing_panics_doc = "allow"
+
+[profile.release]
+lto = "thin"
+codegen-units = 1

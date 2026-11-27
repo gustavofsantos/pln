@@ -1,0 +1,967 @@
+//! The state of the viewer and what each command does to it. Nothing here draws or reads the
+//! terminal, so every behavior is tested without one.
+
+use ratatui::crossterm::event::{KeyEvent, KeyModifiers, MouseButton, MouseEvent, MouseEventKind};
+
+use crate::keys::{Command, Key, Motion, Object, Operator, Parse, Parser, Scroll, Target};
+use crate::layout::Layout;
+use crate::search::{self, Direction, Query};
+use crate::sheet::{Sheet, column_name};
+
+/// The modes of the viewer. Normal reads commands; the others read a line of text.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Mode {
+    Normal,
+    /// Typing a search after `/` or `?`.
+    Search {
+        direction: Direction,
+        input: String,
+    },
+    /// Typing an Ex command after `:`.
+    CommandLine {
+        input: String,
+    },
+}
+
+impl Mode {
+    pub fn label(&self) -> &'static str {
+        match self {
+            Mode::Normal => "NORMAL",
+            Mode::Search { .. } => "SEARCH",
+            Mode::CommandLine { .. } => "COMMAND",
+        }
+    }
+}
+
+/// A line of feedback on the status line until the next key.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Message {
+    pub text: String,
+    pub error: bool,
+}
+
+/// Where the view was when a search started, to go back on `Esc`.
+#[derive(Debug, Clone, Copy)]
+struct Origin {
+    cursor: (usize, usize),
+    top: usize,
+    left: usize,
+}
+
+/// The size of the area the cells are drawn in, set by each draw.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct Viewport {
+    /// Lines for the rows that scroll (below the frozen header).
+    pub height: usize,
+    /// Cells for the columns, right of the row numbers.
+    pub width: usize,
+}
+
+/// The extra cells a column takes on screen around its text: a blank on each side and the
+/// grid line.
+pub const COLUMN_CHROME: usize = 3;
+
+/// Where things were drawn, for the mouse. Set by each draw.
+#[derive(Debug, Clone, Default)]
+pub struct Hits {
+    /// (row, first line, lines) of every row drawn, header included.
+    pub rows: Vec<(usize, u16, u16)>,
+    /// (column, first cell, cells) of every column drawn.
+    pub columns: Vec<(usize, u16, u16)>,
+}
+
+#[allow(clippy::struct_excessive_bools)] // Independent flags of the view.
+pub struct App {
+    pub sheet: Sheet,
+    pub layout: Layout,
+    pub name: String,
+    pub mode: Mode,
+    /// (row, column) of the cell under the cursor.
+    pub cursor: (usize, usize),
+    /// The first row shown below the frozen header.
+    pub top: usize,
+    /// The first column shown.
+    pub left: usize,
+    /// Whether the first row is a header that stays on screen.
+    pub header: bool,
+    pub viewport: Viewport,
+    pub hits: Hits,
+    pub message: Option<Message>,
+    /// The search that `n` and `N` repeat.
+    pub last_search: Option<(Query, Direction)>,
+    /// Whether matches of the last search are highlighted (`:noh` turns it off).
+    pub highlight: bool,
+    /// Text for the clipboard, sent by the loop after the next draw.
+    pub clipboard: Option<String>,
+    pub redraw: bool,
+    pub quit: bool,
+    parser: Parser,
+    origin: Option<Origin>,
+}
+
+impl App {
+    pub fn new(sheet: Sheet, layout: Layout, name: String, header: bool) -> Self {
+        let header = header && sheet.rows() > 1;
+        let first = usize::from(header);
+        Self {
+            sheet,
+            layout,
+            name,
+            mode: Mode::Normal,
+            cursor: (first, 0),
+            top: first,
+            left: 0,
+            header,
+            viewport: Viewport::default(),
+            hits: Hits::default(),
+            message: None,
+            last_search: None,
+            highlight: true,
+            clipboard: None,
+            redraw: false,
+            quit: false,
+            parser: Parser::default(),
+            origin: None,
+        }
+    }
+
+    /// The first row that scrolls.
+    pub fn first_body_row(&self) -> usize {
+        usize::from(self.header)
+    }
+
+    fn last_row(&self) -> usize {
+        self.sheet.rows().saturating_sub(1)
+    }
+
+    fn last_column(&self) -> usize {
+        self.sheet.columns().saturating_sub(1)
+    }
+
+    /// The keys of a Normal mode command being typed.
+    pub fn pending_keys(&self) -> String {
+        self.parser.pending()
+    }
+
+    /// The query whose matches are highlighted now.
+    pub fn highlighted_query(&self) -> Option<Query> {
+        match &self.mode {
+            Mode::Search { input, .. } if !input.is_empty() => Some(Query::new(input)),
+            _ if self.highlight => self.last_search.as_ref().map(|(q, _)| q.clone()),
+            _ => None,
+        }
+    }
+
+    // ----- input -------------------------------------------------------------------------
+
+    pub fn key(&mut self, event: KeyEvent) {
+        let Some(key) = Key::from_event(event) else {
+            return;
+        };
+        if self.mode == Mode::Normal {
+            self.message = None;
+        }
+        match self.mode.clone() {
+            Mode::Normal => {
+                if key == Key::Ctrl('c') {
+                    self.parser.feed(Key::Esc);
+                    self.say("Type :q and press Enter to quit");
+                    return;
+                }
+                if let Parse::Done(command) = self.parser.feed(key) {
+                    self.run(command);
+                }
+            }
+            Mode::Search { direction, input } => self.search_key(key, direction, input),
+            Mode::CommandLine { input } => self.command_line_key(key, input),
+        }
+    }
+
+    pub fn mouse(&mut self, event: MouseEvent) {
+        const WHEEL_ROWS: usize = 3;
+        let sideways = event.modifiers.contains(KeyModifiers::SHIFT);
+        match event.kind {
+            MouseEventKind::ScrollDown if sideways => self.scroll(Scroll::ColumnRight, Some(1)),
+            MouseEventKind::ScrollUp if sideways => self.scroll(Scroll::ColumnLeft, Some(1)),
+            MouseEventKind::ScrollDown => self.scroll(Scroll::LineDown, Some(WHEEL_ROWS)),
+            MouseEventKind::ScrollUp => self.scroll(Scroll::LineUp, Some(WHEEL_ROWS)),
+            MouseEventKind::ScrollRight => self.scroll(Scroll::ColumnRight, Some(1)),
+            MouseEventKind::ScrollLeft => self.scroll(Scroll::ColumnLeft, Some(1)),
+            MouseEventKind::Down(MouseButton::Left) if self.mode == Mode::Normal => {
+                let row = self
+                    .hits
+                    .rows
+                    .iter()
+                    .find(|(_, y, h)| (*y..y + h).contains(&event.row))
+                    .map(|(row, _, _)| *row);
+                let column = self
+                    .hits
+                    .columns
+                    .iter()
+                    .find(|(_, x, w)| (*x..x + w).contains(&event.column))
+                    .map(|(column, _, _)| *column);
+                if let Some(column) = column {
+                    self.cursor = (row.unwrap_or(self.cursor.0), column);
+                    self.ensure_visible();
+                } else if let Some(row) = row {
+                    self.cursor.0 = row;
+                    self.ensure_visible();
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn search_key(&mut self, key: Key, direction: Direction, mut input: String) {
+        match key {
+            Key::Esc | Key::Ctrl('c') => {
+                self.restore_origin();
+                self.mode = Mode::Normal;
+            }
+            Key::Enter => {
+                self.mode = Mode::Normal;
+                self.origin = None;
+                if input.is_empty() {
+                    // An empty search repeats the last one, as in vim.
+                    if let Some((query, _)) = self.last_search.clone() {
+                        self.last_search = Some((query, direction));
+                        self.repeat_search(false);
+                    }
+                    return;
+                }
+                let query = Query::new(&input);
+                self.last_search = Some((query, direction));
+                self.highlight = true;
+                if self.cursor_matches() {
+                    self.ensure_visible();
+                } else {
+                    self.error(format!("Pattern not found: {input}"));
+                }
+            }
+            Key::Backspace if input.is_empty() => {
+                self.restore_origin();
+                self.mode = Mode::Normal;
+            }
+            Key::Backspace | Key::Char(_) | Key::Ctrl('w' | 'u') => {
+                match key {
+                    Key::Backspace => {
+                        input.pop();
+                    }
+                    Key::Ctrl('u') => input.clear(),
+                    Key::Ctrl('w') => {
+                        let kept = input.trim_end().rfind(' ').map_or(0, |i| i + 1);
+                        input.truncate(kept);
+                    }
+                    Key::Char(c) => input.push(c),
+                    _ => {}
+                }
+                self.incremental(direction, &input);
+                self.mode = Mode::Search { direction, input };
+            }
+            _ => {}
+        }
+    }
+
+    /// Moves to the first match of `input` from where the search started.
+    fn incremental(&mut self, direction: Direction, input: &str) {
+        self.restore_origin();
+        let query = Query::new(input);
+        if let Some(origin) = self.origin
+            && let Some((cell, _)) = search::find(&self.sheet, &query, origin.cursor, direction)
+        {
+            self.cursor = cell;
+            self.ensure_visible();
+        }
+    }
+
+    fn cursor_matches(&self) -> bool {
+        self.last_search
+            .as_ref()
+            .is_some_and(|(q, _)| q.matches(self.sheet.cell(self.cursor.0, self.cursor.1)))
+    }
+
+    fn restore_origin(&mut self) {
+        if let Some(origin) = self.origin {
+            self.cursor = origin.cursor;
+            self.top = origin.top;
+            self.left = origin.left;
+        }
+    }
+
+    fn command_line_key(&mut self, key: Key, mut input: String) {
+        match key {
+            Key::Esc | Key::Ctrl('c') => self.mode = Mode::Normal,
+            Key::Backspace if input.is_empty() => self.mode = Mode::Normal,
+            Key::Backspace => {
+                input.pop();
+                self.mode = Mode::CommandLine { input };
+            }
+            Key::Ctrl('u') => {
+                self.mode = Mode::CommandLine {
+                    input: String::new(),
+                }
+            }
+            Key::Char(c) => {
+                input.push(c);
+                self.mode = Mode::CommandLine { input };
+            }
+            Key::Enter => {
+                self.mode = Mode::Normal;
+                self.ex(input.trim());
+            }
+            _ => {}
+        }
+    }
+
+    /// Runs an Ex command typed after `:`.
+    pub fn ex(&mut self, line: &str) {
+        if line.is_empty() {
+            return;
+        }
+        if let Ok(number) = line.parse::<usize>() {
+            self.go_to_row(number);
+            return;
+        }
+        match line {
+            "q" | "q!" | "qa" | "qa!" | "quit" | "x" | "wq" => self.quit = true,
+            "noh" | "nohl" | "nohlsearch" => self.highlight = false,
+            "$" => self.go_to_row(self.sheet.rows()),
+            other => self.error(format!("Not a command: {other}")),
+        }
+    }
+
+    // ----- Normal mode commands -----------------------------------------------------------
+
+    pub fn run(&mut self, command: Command) {
+        match command {
+            Command::Move { motion, count } => {
+                if let Some(cell) = self.motion_target(motion, count) {
+                    self.cursor = cell;
+                    self.ensure_visible();
+                }
+            }
+            Command::Operate {
+                operator,
+                target,
+                count,
+            } => self.operate(operator, target, count),
+            Command::Scroll { scroll, count } => self.scroll(scroll, count),
+            Command::SearchForward => self.start_search(Direction::Forward),
+            Command::SearchBackward => self.start_search(Direction::Backward),
+            Command::SearchCellForward => self.search_cell(Direction::Forward),
+            Command::SearchCellBackward => self.search_cell(Direction::Backward),
+            Command::ExLine => {
+                self.mode = Mode::CommandLine {
+                    input: String::new(),
+                }
+            }
+            Command::Quit => self.quit = true,
+            Command::Redraw => self.redraw = true,
+            Command::ShowPosition => {
+                let text = format!(
+                    "\"{}\" {} rows, {} columns -- {}{}",
+                    self.name,
+                    self.sheet.rows(),
+                    self.sheet.columns(),
+                    column_name(self.cursor.1),
+                    self.cursor.0 + 1
+                );
+                self.say(text);
+            }
+        }
+    }
+
+    fn start_search(&mut self, direction: Direction) {
+        self.origin = Some(Origin {
+            cursor: self.cursor,
+            top: self.top,
+            left: self.left,
+        });
+        self.mode = Mode::Search {
+            direction,
+            input: String::new(),
+        };
+    }
+
+    fn search_cell(&mut self, direction: Direction) {
+        let text = self.sheet.cell(self.cursor.0, self.cursor.1);
+        if text.is_empty() {
+            self.error("No text under the cursor");
+            return;
+        }
+        self.last_search = Some((Query::new(text), direction));
+        self.highlight = true;
+        self.repeat_search(false);
+    }
+
+    /// `n` (or `N` with `reverse`): the next match of the last search.
+    fn repeat_search(&mut self, reverse: bool) {
+        if let Some(cell) = self.search_target(reverse) {
+            self.cursor = cell;
+            self.ensure_visible();
+        }
+    }
+
+    fn search_target(&mut self, reverse: bool) -> Option<(usize, usize)> {
+        let Some((query, direction)) = self.last_search.clone() else {
+            self.error("No previous search");
+            return None;
+        };
+        self.highlight = true;
+        let direction = if reverse {
+            direction.reverse()
+        } else {
+            direction
+        };
+        if let Some((cell, wrapped)) = search::find(&self.sheet, &query, self.cursor, direction) {
+            if wrapped {
+                self.say(match direction {
+                    Direction::Forward => "Search hit BOTTOM, continuing at TOP",
+                    Direction::Backward => "Search hit TOP, continuing at BOTTOM",
+                });
+            }
+            Some(cell)
+        } else {
+            self.error(format!("Pattern not found: {}", query.text()));
+            None
+        }
+    }
+
+    fn go_to_row(&mut self, number: usize) {
+        self.cursor.0 = number.saturating_sub(1).min(self.last_row());
+        self.ensure_visible();
+    }
+
+    /// The cell a motion goes to from the cursor, without moving it.
+    fn motion_target(&mut self, motion: Motion, count: Option<usize>) -> Option<(usize, usize)> {
+        let n = count.unwrap_or(1).max(1);
+        let (row, column) = self.cursor;
+        let (last_row, last_column) = (self.last_row(), self.last_column());
+        Some(match motion {
+            Motion::Left => (row, column.saturating_sub(n)),
+            Motion::Right => (row, column.saturating_add(n).min(last_column)),
+            Motion::Up => (row.saturating_sub(n), column),
+            Motion::Down => (row.saturating_add(n).min(last_row), column),
+            Motion::NextCell => {
+                let columns = self.sheet.columns().max(1);
+                let index = (row * columns + column).saturating_add(n);
+                let index = index.min(self.sheet.rows() * columns - 1);
+                (index / columns, index % columns)
+            }
+            Motion::PrevCell => {
+                let columns = self.sheet.columns().max(1);
+                let index = (row * columns + column).saturating_sub(n);
+                (index / columns, index % columns)
+            }
+            Motion::FirstColumn => (row, 0),
+            Motion::LastColumn => (row, last_column),
+            Motion::FirstRow => (
+                count.map_or(0, |c| c.saturating_sub(1)).min(last_row),
+                column,
+            ),
+            Motion::LastRow => (
+                count
+                    .map_or(last_row, |c| c.saturating_sub(1))
+                    .min(last_row),
+                column,
+            ),
+            Motion::Column => (
+                row,
+                count.map_or(0, |c| c.saturating_sub(1)).min(last_column),
+            ),
+            Motion::ScreenTop | Motion::ScreenMiddle | Motion::ScreenBottom => {
+                let rows = self.fully_visible_rows();
+                let index = match motion {
+                    Motion::ScreenTop => (n - 1).min(rows.len().saturating_sub(1)),
+                    Motion::ScreenMiddle => rows.len().saturating_sub(1) / 2,
+                    _ => rows.len().saturating_sub(n),
+                };
+                (rows.get(index).copied().unwrap_or(row), column)
+            }
+            Motion::NextBlank => {
+                let blank = (row + 1..=last_row).find(|&r| self.sheet.cell(r, column).is_empty());
+                (blank.unwrap_or(last_row), column)
+            }
+            Motion::PrevBlank => {
+                let blank = (0..row)
+                    .rev()
+                    .find(|&r| self.sheet.cell(r, column).is_empty());
+                (blank.unwrap_or(0), column)
+            }
+            Motion::SearchNext => self.search_target(false)?,
+            Motion::SearchPrev => self.search_target(true)?,
+        })
+    }
+
+    fn operate(&mut self, operator: Operator, target: Target, count: Option<usize>) {
+        let (row, column) = self.cursor;
+        let n = count.unwrap_or(1).max(1);
+        // The rectangle the operator covers: rows and columns, inclusive.
+        let (rows, columns) = match target {
+            Target::Rows => (
+                (row, (row + n - 1).min(self.last_row())),
+                (0, self.last_column()),
+            ),
+            Target::Object(Object::Cell) => ((row, row), (column, column)),
+            Target::Object(Object::Row) => ((row, row), (0, self.last_column())),
+            Target::Object(Object::Column) => ((0, self.last_row()), (column, column)),
+            Target::Motion(motion) => {
+                let Some(to) = self.motion_target(motion, count) else {
+                    return;
+                };
+                let rows = (row.min(to.0), row.max(to.0));
+                if linewise(motion) {
+                    (rows, (0, self.last_column()))
+                } else {
+                    (rows, (column.min(to.1), column.max(to.1)))
+                }
+            }
+        };
+        match operator {
+            Operator::Yank => {
+                let text = self.copy_text(rows, columns);
+                let what = describe(rows, columns);
+                self.clipboard = Some(text);
+                self.say(format!("Yanked {what}"));
+            }
+        }
+    }
+
+    /// The cells of a rectangle as text: one cell as it is, more as tab-separated lines.
+    fn copy_text(&self, rows: (usize, usize), columns: (usize, usize)) -> String {
+        if rows.0 == rows.1 && columns.0 == columns.1 {
+            return self.sheet.cell(rows.0, columns.0).to_owned();
+        }
+        let mut out = String::new();
+        for row in rows.0..=rows.1 {
+            let cells: Vec<String> = (columns.0..=columns.1)
+                .map(|column| tsv_field(self.sheet.cell(row, column)))
+                .collect();
+            out.push_str(&cells.join("\t"));
+            out.push('\n');
+        }
+        out
+    }
+
+    // ----- the view -----------------------------------------------------------------------
+
+    /// The rows drawn below the header from `top`, with their heights; the last one may be cut.
+    pub fn visible_rows(&self) -> Vec<(usize, usize)> {
+        let mut out = Vec::new();
+        let mut used = 0;
+        let mut row = self.top;
+        while row < self.sheet.rows() && used < self.viewport.height.max(1) {
+            let height = self.layout.height(&self.sheet, row);
+            out.push((row, height));
+            used += height;
+            row += 1;
+        }
+        out
+    }
+
+    /// The rows that fit whole on screen; the first one always counts.
+    fn fully_visible_rows(&self) -> Vec<usize> {
+        let mut used = 0;
+        let mut out = Vec::new();
+        for (row, height) in self.visible_rows() {
+            used += height;
+            if used > self.viewport.height.max(1) && !out.is_empty() {
+                break;
+            }
+            out.push(row);
+        }
+        out
+    }
+
+    /// The columns drawn from `left`, with their widths on screen; the last one may be cut.
+    pub fn visible_columns(&self) -> Vec<(usize, usize)> {
+        let mut out = Vec::new();
+        let mut used = 0;
+        let mut column = self.left;
+        while column < self.sheet.columns() && used < self.viewport.width.max(1) {
+            let width = self.layout.width(column) + COLUMN_CHROME;
+            out.push((column, width));
+            used += width;
+            column += 1;
+        }
+        out
+    }
+
+    /// The first row that puts `row` at the bottom of the screen.
+    fn top_for_bottom(&self, row: usize) -> usize {
+        let mut used = 0;
+        let mut top = row;
+        let first = self.first_body_row();
+        loop {
+            used += self.layout.height(&self.sheet, top);
+            if top == first
+                || used + self.layout.height(&self.sheet, top - 1) > self.viewport.height.max(1)
+            {
+                return top;
+            }
+            top -= 1;
+        }
+    }
+
+    /// Scrolls so the cursor's cell is on screen.
+    pub fn ensure_visible(&mut self) {
+        let first = self.first_body_row();
+        self.top = self.top.clamp(first, self.last_row().max(first));
+        let row = self.cursor.0;
+        if row < first {
+            self.top = first;
+        } else if row < self.top {
+            self.top = row;
+        } else if !self.fully_visible_rows().contains(&row) {
+            self.top = self.top_for_bottom(row);
+        }
+        let column = self.cursor.1;
+        if column < self.left {
+            self.left = column;
+        } else {
+            // Move right until the cursor's column fits whole, or is the first shown.
+            while self.left < column {
+                let needed: usize = (self.left..=column)
+                    .map(|c| self.layout.width(c) + COLUMN_CHROME)
+                    .sum();
+                if needed <= self.viewport.width.max(1) {
+                    break;
+                }
+                self.left += 1;
+            }
+        }
+    }
+
+    /// Moves the cursor onto the screen after the view scrolled.
+    fn keep_cursor_on_screen(&mut self) {
+        if self.cursor.0 >= self.first_body_row() {
+            let rows = self.fully_visible_rows();
+            if let (Some(&first), Some(&last)) = (rows.first(), rows.last()) {
+                self.cursor.0 = self.cursor.0.clamp(first, last);
+            }
+        }
+        let columns = self.visible_columns();
+        let mut used = 0;
+        let mut whole = Vec::new();
+        for (column, width) in columns {
+            used += width;
+            if used > self.viewport.width.max(1) && !whole.is_empty() {
+                break;
+            }
+            whole.push(column);
+        }
+        if let (Some(&first), Some(&last)) = (whole.first(), whole.last()) {
+            self.cursor.1 = self.cursor.1.clamp(first, last);
+        }
+    }
+
+    pub fn scroll(&mut self, scroll: Scroll, count: Option<usize>) {
+        let first = self.first_body_row();
+        let last = self.last_row().max(first);
+        let n = count.unwrap_or(1).max(1);
+        match scroll {
+            Scroll::LineDown => self.top = (self.top + n).min(last),
+            Scroll::LineUp => self.top = self.top.saturating_sub(n).max(first),
+            Scroll::HalfDown | Scroll::HalfUp => {
+                let half = count.unwrap_or_else(|| (self.fully_visible_rows().len() / 2).max(1));
+                if scroll == Scroll::HalfDown {
+                    self.top = (self.top + half).min(last);
+                    self.cursor.0 = (self.cursor.0 + half).min(self.last_row());
+                } else {
+                    self.top = self.top.saturating_sub(half).max(first);
+                    self.cursor.0 = self
+                        .cursor
+                        .0
+                        .saturating_sub(half)
+                        .max(first.min(self.cursor.0));
+                }
+            }
+            Scroll::PageDown => {
+                for _ in 0..n {
+                    let rows = self.fully_visible_rows();
+                    let bottom = rows.last().copied().unwrap_or(self.top);
+                    self.top = if rows.len() > 2 {
+                        bottom - 1
+                    } else {
+                        bottom + 1
+                    }
+                    .min(last);
+                }
+            }
+            Scroll::PageUp => {
+                for _ in 0..n {
+                    self.top = if self.top <= first {
+                        first
+                    } else {
+                        self.top_for_bottom(self.top - 1).max(first)
+                    };
+                }
+            }
+            Scroll::CursorTop | Scroll::CursorMiddle | Scroll::CursorBottom => {
+                if let Some(row) = count {
+                    self.cursor.0 = row.saturating_sub(1).min(self.last_row());
+                }
+                let row = self.cursor.0.max(first);
+                self.top = match scroll {
+                    Scroll::CursorTop => row,
+                    Scroll::CursorBottom => self.top_for_bottom(row),
+                    _ => self.top_for_middle(row),
+                };
+            }
+            Scroll::ColumnRight => self.left = (self.left + n).min(self.last_column()),
+            Scroll::ColumnLeft => self.left = self.left.saturating_sub(n),
+        }
+        self.keep_cursor_on_screen();
+    }
+
+    fn top_for_middle(&self, row: usize) -> usize {
+        let half = self.viewport.height.max(1) / 2;
+        let mut used = self.layout.height(&self.sheet, row) / 2;
+        let mut top = row;
+        while top > self.first_body_row() {
+            let above = self.layout.height(&self.sheet, top - 1);
+            if used + above > half {
+                break;
+            }
+            used += above;
+            top -= 1;
+        }
+        top
+    }
+
+    // ----- messages -----------------------------------------------------------------------
+
+    pub fn say(&mut self, text: impl Into<String>) {
+        self.message = Some(Message {
+            text: text.into(),
+            error: false,
+        });
+    }
+
+    pub fn error(&mut self, text: impl Into<String>) {
+        self.message = Some(Message {
+            text: text.into(),
+            error: true,
+        });
+    }
+}
+
+/// Vertical motions cover whole rows, as vim's linewise motions cover whole lines.
+fn linewise(motion: Motion) -> bool {
+    matches!(
+        motion,
+        Motion::Up
+            | Motion::Down
+            | Motion::FirstRow
+            | Motion::LastRow
+            | Motion::ScreenTop
+            | Motion::ScreenMiddle
+            | Motion::ScreenBottom
+            | Motion::NextBlank
+            | Motion::PrevBlank
+    )
+}
+
+fn describe(rows: (usize, usize), columns: (usize, usize)) -> String {
+    let (r, c) = (rows.1 - rows.0 + 1, columns.1 - columns.0 + 1);
+    let plural = |n: usize, word: &str| {
+        if n == 1 {
+            format!("1 {word}")
+        } else {
+            format!("{n} {word}s")
+        }
+    };
+    if r == 1 && c == 1 {
+        format!("cell {}{}", column_name(columns.0), rows.0 + 1)
+    } else {
+        format!("{} × {}", plural(r, "row"), plural(c, "column"))
+    }
+}
+
+/// A cell as a field of tab-separated text: quoted when it holds a tab, a line break or a quote.
+fn tsv_field(text: &str) -> String {
+    if text.contains(['\t', '\n', '\r', '"']) {
+        format!("\"{}\"", text.replace('"', "\"\""))
+    } else {
+        text.to_owned()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::layout::Limits;
+    use ratatui::crossterm::event::KeyCode;
+
+    fn app_with(rows: usize, columns: usize, header: bool) -> App {
+        let data: Vec<Vec<String>> = (0..rows)
+            .map(|r| (0..columns).map(|c| format!("r{r}c{c}")).collect())
+            .collect();
+        let sheet = Sheet::from_rows(data);
+        let layout = Layout::new(&sheet, Limits::default());
+        let mut app = App::new(sheet, layout, "test.csv".into(), header);
+        // Ten lines of rows, and room for three columns of "r00c0" (5 + 3 cells each).
+        app.viewport = Viewport {
+            height: 10,
+            width: 24,
+        };
+        app
+    }
+
+    fn press(app: &mut App, keys: &str) {
+        for c in keys.chars() {
+            let code = match c {
+                '\n' => KeyCode::Enter,
+                '\u{1b}' => KeyCode::Esc,
+                '\u{8}' => KeyCode::Backspace,
+                c => KeyCode::Char(c),
+            };
+            app.key(KeyEvent::new(code, KeyModifiers::NONE));
+        }
+    }
+
+    fn ctrl(app: &mut App, c: char) {
+        app.key(KeyEvent::new(KeyCode::Char(c), KeyModifiers::CONTROL));
+    }
+
+    #[test]
+    fn the_cursor_starts_below_the_header() {
+        let app = app_with(5, 3, true);
+        assert_eq!(app.cursor, (1, 0));
+        let app = app_with(5, 3, false);
+        assert_eq!(app.cursor, (0, 0));
+    }
+
+    #[test]
+    fn hjkl_move_and_stop_at_the_edges() {
+        let mut app = app_with(5, 3, false);
+        press(&mut app, "jjl");
+        assert_eq!(app.cursor, (2, 1));
+        press(&mut app, "10j10l");
+        assert_eq!(app.cursor, (4, 2));
+        press(&mut app, "kh");
+        assert_eq!(app.cursor, (3, 1));
+        press(&mut app, "gg0");
+        assert_eq!(app.cursor, (0, 0));
+        press(&mut app, "G$");
+        assert_eq!(app.cursor, (4, 2));
+        press(&mut app, "2G");
+        assert_eq!(app.cursor, (1, 2));
+        press(&mut app, ":4\n");
+        assert_eq!(app.cursor, (3, 2));
+    }
+
+    #[test]
+    fn w_and_b_walk_cells_across_rows() {
+        let mut app = app_with(3, 3, false);
+        press(&mut app, "$w");
+        assert_eq!(app.cursor, (1, 0));
+        press(&mut app, "b");
+        assert_eq!(app.cursor, (0, 2));
+    }
+
+    #[test]
+    fn moving_down_scrolls_the_rows() {
+        let mut app = app_with(100, 3, true);
+        press(&mut app, "20j");
+        assert_eq!(app.cursor.0, 21);
+        assert!(app.visible_rows().iter().any(|(r, _)| *r == 21));
+        assert_eq!(app.top, 12);
+        press(&mut app, "gg");
+        assert_eq!(app.top, 1);
+    }
+
+    #[test]
+    fn moving_right_scrolls_the_columns() {
+        let mut app = app_with(3, 10, false);
+        press(&mut app, "5l");
+        assert_eq!(app.left, 3);
+        press(&mut app, "0");
+        assert_eq!(app.left, 0);
+    }
+
+    #[test]
+    fn scrolling_keeps_the_cursor_on_screen() {
+        let mut app = app_with(100, 3, false);
+        ctrl(&mut app, 'e');
+        assert_eq!((app.top, app.cursor.0), (1, 1));
+        ctrl(&mut app, 'd');
+        assert_eq!((app.top, app.cursor.0), (6, 6));
+        ctrl(&mut app, 'f');
+        assert!(app.top > 6);
+        press(&mut app, "50Gzz");
+        assert_eq!(app.top, 44);
+        press(&mut app, "zt");
+        assert_eq!(app.top, 49);
+    }
+
+    #[test]
+    fn the_mouse_wheel_scrolls() {
+        let mut app = app_with(100, 10, false);
+        let wheel = |kind, modifiers| MouseEvent {
+            kind,
+            column: 5,
+            row: 5,
+            modifiers,
+        };
+        app.mouse(wheel(MouseEventKind::ScrollDown, KeyModifiers::NONE));
+        assert_eq!(app.top, 3);
+        assert_eq!(app.cursor.0, 3);
+        app.mouse(wheel(MouseEventKind::ScrollDown, KeyModifiers::SHIFT));
+        assert_eq!(app.left, 1);
+        assert_eq!(app.cursor.1, 1);
+    }
+
+    #[test]
+    fn search_moves_to_matches_and_escape_goes_back() {
+        let mut app = app_with(50, 3, true);
+        press(&mut app, "/r30c2");
+        assert_eq!(app.cursor, (30, 2));
+        press(&mut app, "\u{1b}");
+        assert_eq!(app.cursor, (1, 0));
+        assert_eq!(app.mode, Mode::Normal);
+
+        press(&mut app, "/c1\n");
+        assert_eq!(app.cursor, (1, 1));
+        press(&mut app, "n");
+        assert_eq!(app.cursor, (2, 1));
+        press(&mut app, "N");
+        assert_eq!(app.cursor, (1, 1));
+        press(&mut app, "/nothing\n");
+        assert!(app.message.as_ref().unwrap().error);
+    }
+
+    #[test]
+    fn yank_copies_cells_rows_and_ranges() {
+        let mut app = app_with(5, 3, true);
+        press(&mut app, "yiw");
+        assert_eq!(app.clipboard.take().as_deref(), Some("r1c0"));
+        press(&mut app, "yy");
+        assert_eq!(app.clipboard.take().as_deref(), Some("r1c0\tr1c1\tr1c2\n"));
+        press(&mut app, "2yy");
+        assert_eq!(app.clipboard.take().unwrap().lines().count(), 2);
+        press(&mut app, "yl");
+        assert_eq!(app.clipboard.take().as_deref(), Some("r1c0\tr1c1\n"));
+        press(&mut app, "yj");
+        assert_eq!(app.clipboard.take().unwrap().lines().count(), 2);
+        press(&mut app, "yic");
+        assert_eq!(app.clipboard.take().unwrap().lines().count(), 5);
+        assert_eq!(app.cursor, (1, 0));
+    }
+
+    #[test]
+    fn quit_takes_q_or_ex() {
+        let mut app = app_with(2, 2, false);
+        press(&mut app, ":nope\n");
+        assert!(!app.quit);
+        press(&mut app, ":q\n");
+        assert!(app.quit);
+    }
+
+    #[test]
+    fn tsv_quotes_what_needs_it() {
+        assert_eq!(tsv_field("plain"), "plain");
+        assert_eq!(tsv_field("a\tb"), "\"a\tb\"");
+        assert_eq!(tsv_field("say \"hi\""), "\"say \"\"hi\"\"\"");
+    }
+}
