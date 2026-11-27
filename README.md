@@ -45,6 +45,7 @@ Other targets: `make build`, `make run ARGS="data.csv"`, `make test`, `make lint
 | `-H`, `--no-header` | The first row is data: it scrolls with the others. |
 | `-w`, `--max-width N` | The widest a column gets before its text wraps. |
 | `-l`, `--max-lines N` | The most lines a row takes. |
+| `-t`, `--theme T` | `auto` (default), `light` or `dark`. `auto` asks the terminal for its background color, and the row stripes are that color mixed with a little black (light themes) or white (dark themes). |
 
 ## Keys
 
@@ -143,6 +144,7 @@ block; `V G :w rest.csv` writes the rows from the cursor to the end to a file.
 | `keys.rs` | The Normal mode grammar: `[count] command`, `[count] operator [count] motion`, `operator operator`, `operator i/a object`. |
 | `app.rs` | The state (mode, cursor, scroll, search) and what each command does to it. No terminal. |
 | `search.rs` | Matching and finding text. |
+| `theme.rs` | Colors derived from the terminal's background (OSC 11). |
 | `number.rs` | Reading numbers in cells; the sum or count of a selection. |
 | `ui.rs` | Drawing with ratatui. |
 | `main.rs` | Arguments, the terminal and the event loop. |

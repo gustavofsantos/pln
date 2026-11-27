@@ -46,6 +46,11 @@ OPTIONS
     -l, --max-lines N
         The most lines a row takes on screen. Default 8.
 
+    -t, --theme auto|light|dark
+        How to pick colors that suit the terminal's background. auto,
+        the default, asks the terminal for its background color (see
+        COLORS). light and dark skip the question.
+
     -h, --help
         Print a short help and exit.
 
@@ -296,6 +301,24 @@ MOUSE
 
     While pln has the mouse, the terminal's own text selection usually
     needs Shift held down.
+
+COLORS
+    The striped rows and the cell bar use a background close to the
+    terminal's own: on a light background it is mixed with a little
+    black, on a dark one with a little white, so the stripes stay faint
+    in any theme. The cursor's cell name, row number and column name
+    are yellow on a dark background and dark amber on a light one.
+
+    At start pln asks the terminal for its background color (the OSC 11
+    query, answered by most terminals and by tmux). A terminal that does
+    not answer is usually known at once; pln waits at most a quarter of
+    a second. Without an answer it reads COLORFGBG when the terminal
+    sets it, and else uses colors for a dark background. --theme light
+    or --theme dark decides without asking; an alias such as
+
+        alias pln='pln --theme light'
+
+    keeps the choice.
 
 CLIPBOARD
     pln copies with the OSC 52 escape sequence, which most terminals

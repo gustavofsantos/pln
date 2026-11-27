@@ -118,6 +118,8 @@ pub struct App {
     /// The summary of the last selection measured, kept while the selection does not change:
     /// a whole column of a large file is read once, not on every draw.
     summary: std::cell::RefCell<Option<(Rect, crate::number::Summary)>>,
+    /// Colors derived from the terminal's background.
+    pub theme: crate::theme::Theme,
 }
 
 impl App {
@@ -146,6 +148,7 @@ impl App {
             visual: None,
             last_visual: None,
             summary: std::cell::RefCell::new(None),
+            theme: crate::theme::Theme::default(),
         }
     }
 

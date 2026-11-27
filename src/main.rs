@@ -6,6 +6,7 @@ mod layout;
 mod number;
 mod search;
 mod sheet;
+mod theme;
 mod ui;
 mod wrap;
 
@@ -37,6 +38,7 @@ Options:
   -H, --no-header      Do not keep the first row on screen as a header
   -w, --max-width N    The widest a column gets before its text wraps (default 30)
   -l, --max-lines N    The most lines a row takes (default 8)
+  -t, --theme T        auto (default: ask the terminal), light or dark
   -h, --help           Show this help
   -V, --version        Show the version
 
@@ -54,6 +56,7 @@ struct Options {
     header: bool,
     limits: Limits,
     row: Option<usize>,
+    theme: theme::Choice,
 }
 
 enum Parsed {
@@ -76,6 +79,7 @@ fn parse_args(args: impl IntoIterator<Item = String>) -> Result<Parsed, String> 
     let mut header = true;
     let mut limits = Limits::default();
     let mut row = None;
+    let mut theme = theme::Choice::Auto;
     let number = |name: &str, value: Option<String>| -> Result<usize, String> {
         let value = value.ok_or_else(|| format!("{name} needs a value"))?;
         value
@@ -91,6 +95,11 @@ fn parse_args(args: impl IntoIterator<Item = String>) -> Result<Parsed, String> 
                 return Ok(Parsed::Exit(format!("pln {}", env!("CARGO_PKG_VERSION"))));
             }
             "-H" | "--no-header" => header = false,
+            "-t" | "--theme" => {
+                let value = args.next().ok_or("--theme needs a value")?;
+                theme = theme::Choice::parse(&value)
+                    .ok_or_else(|| format!("--theme: auto, light or dark, not {value:?}"))?;
+            }
             "-d" | "--delimiter" => {
                 let value = args.next().ok_or("--delimiter needs a value")?;
                 delimiter = Some(match value.as_str() {
@@ -120,6 +129,7 @@ fn parse_args(args: impl IntoIterator<Item = String>) -> Result<Parsed, String> 
         header,
         limits,
         row,
+        theme,
     }))
 }
 
@@ -146,6 +156,8 @@ fn main() -> ExitCode {
     };
     let layout = Layout::new(&sheet, options.limits);
     let mut app = App::new(sheet, layout, name, options.header);
+    // Asked before the terminal is taken over: the answer comes back as input.
+    app.theme = theme::Theme::detect(options.theme);
     if let Some(row) = options.row {
         app.ex(&row.to_string());
     }

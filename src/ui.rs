@@ -15,10 +15,8 @@ use crate::wrap;
 const GRID: Style = Style::new().fg(Color::DarkGray);
 const HEADER: Style = Style::new().add_modifier(Modifier::BOLD);
 const NAMES: Style = Style::new().fg(Color::DarkGray);
-const ACTIVE_NAME: Style = Style::new().fg(Color::Yellow).add_modifier(Modifier::BOLD);
 const CURSOR: Style = Style::new().add_modifier(Modifier::REVERSED);
 const MATCH: Style = Style::new().fg(Color::Black).bg(Color::Yellow);
-const STRIPE: Color = Color::Indexed(235);
 /// Selected cells in Visual mode.
 const SELECTED: Style = Style::new().fg(Color::White).bg(Color::Indexed(24));
 
@@ -149,6 +147,13 @@ fn gutter_width(app: &App) -> u16 {
     u16::try_from(letters + digits + 3).unwrap_or(u16::MAX)
 }
 
+/// The cursor's row number and column name, and the names of the selected ones.
+fn active_name(app: &App) -> Style {
+    Style::new()
+        .fg(app.theme.accent)
+        .add_modifier(Modifier::BOLD)
+}
+
 /// The cursor's cell name and its text, newlines shown as `↵`.
 fn draw_cell_bar(buf: &mut Buffer, app: &App, area: Rect, gutter: u16) {
     let (row, column) = app.cursor;
@@ -158,10 +163,10 @@ fn draw_cell_bar(buf: &mut Buffer, app: &App, area: Rect, gutter: u16) {
         " {:>inner$} ",
         format!("{}{}", column_name(column), row + 1)
     );
-    buf.set_style(area, Style::new().bg(STRIPE));
-    buf.set_string(area.x, area.y, &name, ACTIVE_NAME.bg(STRIPE));
+    buf.set_style(area, Style::new().bg(app.theme.stripe));
+    buf.set_string(area.x, area.y, &name, active_name(app).bg(app.theme.stripe));
     let x = area.x + gutter - 1;
-    buf.set_string(x, area.y, "│ ", GRID.bg(STRIPE));
+    buf.set_string(x, area.y, "│ ", GRID.bg(app.theme.stripe));
     let text: String = app
         .sheet
         .cell(row, column)
@@ -179,7 +184,7 @@ fn draw_cell_bar(buf: &mut Buffer, app: &App, area: Rect, gutter: u16) {
         area.y,
         wrap::truncate(&text, room),
         room,
-        Style::new().bg(STRIPE),
+        Style::new().bg(app.theme.stripe),
     );
 }
 
@@ -194,7 +199,7 @@ fn draw_column_names(buf: &mut Buffer, app: &App, columns: &[Placed], x: u16, y:
             .selection()
             .is_some_and(|(_, c)| (c.0..=c.1).contains(&placed.column));
         let style = if placed.column == app.cursor.1 || in_selection {
-            ACTIVE_NAME
+            active_name(app)
         } else {
             NAMES
         };
@@ -235,13 +240,13 @@ fn draw_row(
     let is_header = app.header && row == 0;
     let mut base = if is_header { HEADER } else { Style::new() };
     if !is_header && row % 2 == 1 {
-        base = base.bg(STRIPE);
+        base = base.bg(app.theme.stripe);
     }
     // Row number, on the first line of the row.
     let selection = app.selection();
     let number_style =
         if row == app.cursor.0 || selection.is_some_and(|(r, _)| (r.0..=r.1).contains(&row)) {
-            ACTIVE_NAME
+            active_name(app)
         } else {
             NAMES
         };
