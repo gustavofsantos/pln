@@ -25,6 +25,7 @@ const USAGE: &str = "\
 pln: view a spreadsheet in the terminal
 
 Usage: pln [options] [+ROW] FILE
+       pln manual          Print the full manual (pln manual | less)
 
 FILE is a CSV or TSV file, or - for standard input.
 
@@ -40,7 +41,10 @@ Options:
 
 Keys (Normal mode): hjkl move, w/b next/previous cell, 0/$ first/last column,
 gg/G first/last row, Ctrl-d/Ctrl-u half a screen, / ? n N search,
-yy yank row, yiw yank cell, :q quit. See the README for the rest.";
+yy yank row, yiw yank cell, :q quit. See `pln manual` for the rest.";
+
+/// The full manual, printed by `pln manual`.
+const MANUAL: &str = include_str!("manual.txt");
 
 #[derive(Debug, PartialEq, Eq)]
 struct Options {
@@ -57,7 +61,15 @@ enum Parsed {
 }
 
 fn parse_args(args: impl IntoIterator<Item = String>) -> Result<Parsed, String> {
-    let mut args = args.into_iter();
+    let mut args = args.into_iter().peekable();
+    // `manual` is a command only as the first argument; `pln ./manual` opens a file of that name.
+    if args.peek().map(String::as_str) == Some("manual") {
+        args.next();
+        return match args.next() {
+            None => Ok(Parsed::Exit(MANUAL.to_owned())),
+            Some(extra) => Err(format!("manual takes no arguments, not {extra}")),
+        };
+    }
     let mut file = None;
     let mut delimiter = None;
     let mut header = true;
@@ -113,10 +125,7 @@ fn parse_args(args: impl IntoIterator<Item = String>) -> Result<Parsed, String> 
 fn main() -> ExitCode {
     let options = match parse_args(std::env::args().skip(1)) {
         Ok(Parsed::Run(options)) => options,
-        Ok(Parsed::Exit(text)) => {
-            println!("{text}");
-            return ExitCode::SUCCESS;
-        }
+        Ok(Parsed::Exit(text)) => return print(&text),
         Err(error) => {
             eprintln!("pln: {error}");
             return ExitCode::from(2);
@@ -141,6 +150,30 @@ fn main() -> ExitCode {
     }
     match run(&mut app) {
         Ok(()) => ExitCode::SUCCESS,
+        Err(error) => {
+            eprintln!("pln: {error}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+/// Writes `text` to standard output. A reader that stops early, such as `less` quit before
+/// the end, is not an error.
+fn print(text: &str) -> ExitCode {
+    let mut out = io::stdout().lock();
+    let written = out
+        .write_all(text.as_bytes())
+        .and_then(|()| {
+            if text.ends_with('\n') {
+                Ok(())
+            } else {
+                out.write_all(b"\n")
+            }
+        })
+        .and_then(|()| out.flush());
+    match written {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(error) if error.kind() == io::ErrorKind::BrokenPipe => ExitCode::SUCCESS,
         Err(error) => {
             eprintln!("pln: {error}");
             ExitCode::FAILURE
@@ -235,6 +268,28 @@ mod tests {
         );
         assert_eq!(options.row, Some(12));
         assert_eq!(run_options("-d tab -").delimiter, Some(b'\t'));
+    }
+
+    #[test]
+    fn manual_prints_the_manual_and_only_as_the_first_argument() {
+        match args("manual") {
+            Ok(Parsed::Exit(text)) => {
+                assert!(text.starts_with("PLN(1)"));
+                assert!(text.contains("SEARCH MODE"));
+            }
+            _ => panic!("manual did not print"),
+        }
+        assert!(args("manual extra").is_err());
+        assert_eq!(run_options("./manual").file, PathBuf::from("./manual"));
+        assert_eq!(run_options("-H manual").file, PathBuf::from("manual"));
+    }
+
+    #[test]
+    fn the_manual_fits_eighty_columns_and_has_no_escapes() {
+        for line in MANUAL.lines() {
+            assert!(line.chars().count() <= 80, "too wide: {line}");
+            assert!(!line.contains('\x1b'), "escape in: {line}");
+        }
     }
 
     #[test]

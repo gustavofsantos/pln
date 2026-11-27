@@ -1,0 +1,257 @@
+PLN(1)                          User Manual                          PLN(1)
+
+NAME
+    pln - a modal, vim-like spreadsheet viewer for the terminal
+
+SYNOPSIS
+    pln [OPTIONS] [+ROW] FILE
+    pln [OPTIONS] [+ROW] -
+    pln manual
+    pln --help | --version
+
+DESCRIPTION
+    pln shows a CSV or TSV file as a spreadsheet: column letters on top,
+    row numbers on the left, a grid between the cells, and the first row
+    kept on screen as a header while the rest scrolls. It reads the file
+    and never writes it.
+
+    It is modal, like vim. NORMAL mode reads commands, SEARCH mode reads
+    a search after / or ?, and COMMAND mode reads a command after :.
+
+    `pln manual` prints this manual. Read it with a pager:
+
+        pln manual | less
+
+    A file named `manual` opens with `pln ./manual`.
+
+OPTIONS
+    +ROW
+        Start with the cursor on row ROW, as numbered on the left.
+
+    -d, --delimiter C
+        The character between fields. `\t` or `tab` names a tab.
+        Without it, `.tsv` and `.tab` files use a tab, `.psv` files use
+        `|`, and other files use whichever of `,` `;` tab `|` occurs most
+        on the first line (outside quotes); a comma when none does.
+
+    -H, --no-header
+        The first row is data: it scrolls with the others and the cursor
+        starts on it.
+
+    -w, --max-width N
+        The widest a column gets, in characters, before its text wraps.
+        Default 30.
+
+    -l, --max-lines N
+        The most lines a row takes on screen. Default 8.
+
+    -h, --help
+        Print a short help and exit.
+
+    -V, --version
+        Print the version and exit.
+
+    FILE
+        The file to show. `-` reads standard input, so pln can end a
+        pipeline: `psql -A -F, -c '...' | pln -`. The keyboard is still
+        read from the terminal.
+
+THE SCREEN
+    From top to bottom:
+
+    Cell bar
+        The name of the cell under the cursor (B12) and its whole text,
+        line breaks shown as ↵. Use it to read a cell that is cut short.
+
+    Column names
+        A, B, ... Z, AA, AB, ... The cursor's column is highlighted.
+
+    Header
+        The first row of the file, in bold, under a rule. It stays on
+        screen while the rows scroll (unless -H).
+
+    Rows
+        Numbered on the left from 1, the header being row 1. The
+        cursor's row number is highlighted. Every other row has a darker
+        background.
+
+    Status line
+        The mode, then the file name or the last message, then the keys
+        of a command being typed, the cell name, the row (12/340) and
+        the column (3/8). In SEARCH and COMMAND mode it is the line
+        being typed.
+
+    Each column is as wide as its widest text, up to --max-width. Text
+    wider than that wraps onto more lines, breaking between words; a word
+    longer than the column is cut. A row is as tall as its tallest cell,
+    up to --max-lines, so every cell of a row lines up. A cell cut at the
+    line limit ends with …. Numbers are aligned to the right.
+
+    Columns that do not fit scroll sideways, a whole column at a time;
+    the last column on screen may be cut at the edge.
+
+NORMAL MODE
+    Most commands take a count typed before them: 10j goes down ten rows,
+    5G goes to row 5. Esc drops a command half typed. The keys typed so
+    far show on the status line.
+
+  Moving the cursor
+    h  j  k  l             Left, down, up, right. The arrows, Backspace
+                           (left), Space (right), Enter, Ctrl-n (down)
+                           and Ctrl-p (up) do the same.
+    w  e  Tab              The next cell; after the last column, the first
+                           cell of the next row.
+    b  Shift-Tab           The previous cell; before the first column,
+                           the last cell of the previous row.
+    0  ^  Home  g0         The first column.
+    $  End  g$             The last column.
+    gg                     The first row; with a count, that row (5gg).
+    G                      The last row; with a count, that row (5G).
+    |                      Column COUNT: 3| is column C. Without a count,
+                           the first column.
+    H  M  L                The top, middle and bottom row on screen.
+                           3H is the third row from the top.
+    }  {                   Down or up to the next row whose cell in this
+                           column is empty: the end of a block of data.
+
+  Scrolling the view
+    Ctrl-e  Ctrl-y         One row down, up. The cursor stays on the
+                           same cell unless it would leave the screen.
+    Ctrl-d  Ctrl-u         Half a screen down, up; the cursor moves the
+                           same number of rows. A count sets how many.
+    Ctrl-f  Ctrl-b         A screen down, up. PageDown and PageUp do the
+                           same.
+    zt  zz  zb             Scroll so the cursor's row is at the top, the
+                           middle or the bottom of the screen. With a
+                           count, move to that row first. z<Enter>, z.
+                           and z- are the same.
+    zl  zh                 One column right, left.
+
+  Searching
+    /TEXT<Enter>           Search forward for TEXT.
+    ?TEXT<Enter>           Search backward for TEXT.
+    n                      The next match, in the direction of the last
+                           search.
+    N                      The next match the other way.
+    *  #                   Search forward, backward for the whole text of
+                           the cell under the cursor.
+
+    See SEARCH MODE for how text is matched.
+
+  Yanking (copying)
+    Yanked text goes to the system clipboard (see CLIPBOARD). The
+    status line says what was yanked.
+
+    yy                     The cursor's row. 3yy: three rows from it.
+    yiw  yaw               The cell under the cursor. In pln a cell is
+                           what vim calls a word.
+    yir  yar               The whole row.
+    yic  yac               The whole column, header included.
+    y{motion}              From the cursor to where the motion goes,
+                           without moving the cursor. Counts multiply:
+                           2y3l is y6l.
+                             yl  y$  y0  yw  y3l   cells of this row
+                             yj  y3j  yG  ygg  y}  whole rows, as vim's
+                                                   linewise motions
+                             yn  yN                from the cursor to
+                                                   the next match
+
+    One cell is copied as it is. More cells are copied as lines of
+    fields separated by tabs, which paste into a spreadsheet as cells.
+    A field holding a tab, a line break or a double quote is quoted,
+    with its quotes doubled.
+
+  Other
+    :                      Open COMMAND mode.
+    q  ZZ  ZQ              Quit.
+    Ctrl-g                 Show the file, its size and the cursor's cell.
+    Ctrl-l                 Redraw the screen.
+    Ctrl-c                 Drop the command being typed. It does not
+                           quit; the status line says how to.
+
+SEARCH MODE
+    / and ? open a line at the bottom of the screen. As you type, the
+    cursor moves to the first match from where it was, and every match
+    on screen is highlighted.
+
+    Enter                  Keep the search. An empty search repeats the
+                           last one.
+    Esc  Ctrl-c            Cancel: the cursor and the view go back to
+                           where they were.
+    Backspace              Delete a character; on an empty line, cancel.
+    Ctrl-w                 Delete the last word.
+    Ctrl-u                 Delete the whole line.
+
+    TEXT is plain text, not a pattern, found anywhere in a cell's text.
+    It ignores case unless it has an upper-case letter: `natal` finds
+    Natal and NATAL, `Natal` finds only Natal (vim's smartcase).
+
+    Cells are searched in reading order, left to right and then down.
+    At the end of the sheet the search goes round to the start and the
+    status line says so. Highlighting stays until the next search or
+    :noh.
+
+COMMAND MODE
+    : opens a line at the bottom of the screen. Enter runs it; Esc,
+    Ctrl-c or Backspace on an empty line cancel; Ctrl-u clears it.
+
+    :N                     Go to row N.
+    :$                     Go to the last row.
+    :q  :q!  :qa  :x  :wq  Quit. pln never writes the file.
+    :noh  :nohlsearch      Hide the highlighting of the last search.
+
+MOUSE
+    Wheel                  Scroll three rows. The cursor stays on screen.
+    Shift+Wheel            Scroll one column sideways. A horizontal wheel
+                           or a touchpad's sideways swipe does the same.
+    Click                  Move the cursor to the cell. A click on a row
+                           number or a column name moves to that row or
+                           column.
+
+    While pln has the mouse, the terminal's own text selection usually
+    needs Shift held down.
+
+CLIPBOARD
+    pln copies with the OSC 52 escape sequence, which most terminals
+    understand (kitty, WezTerm, Alacritty, foot, Ghostty, iTerm2,
+    Windows Terminal) and which works over SSH. Inside tmux, set
+
+        set -g set-clipboard on
+
+    in ~/.tmux.conf. Some terminals ask before letting a program write
+    the clipboard, or turn it off by default.
+
+EXAMPLES
+    pln sales.csv
+        Show a file.
+
+    pln +500 -w 50 report.tsv
+        Start on row 500, with columns up to 50 characters wide.
+
+    pln -d ';' export.csv
+        A file separated by semicolons.
+
+    pln -H -l 1 log.csv
+        No header, one line per row: the densest view.
+
+    curl -s https://example.com/data.csv | pln -
+        Read from a pipe.
+
+    pln manual | less
+        Read this manual.
+
+    In a session: /error<Enter> finds the first cell holding "error",
+    n goes to the next, yy copies its row, :q quits.
+
+GITMASTER
+    The terminal companion of GitMaster can open CSV files in pln when
+    Enter is pressed on one of their lines:
+
+        git config --global gitmaster-open.csv.command pln
+
+EXIT STATUS
+    0 on success, 1 when the file cannot be read or parsed or the
+    terminal fails, 2 when the arguments are wrong.
+
+SEE ALSO
+    vim(1), less(1)

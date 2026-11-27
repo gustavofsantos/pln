@@ -8,7 +8,11 @@ pln data.csv
 pln +120 report.tsv          # start on row 120
 some-query | pln -           # read standard input
 pln -d ';' -w 40 export.csv  # semicolons, columns up to 40 cells wide
+pln manual | less            # the full manual
 ```
+
+`pln manual` prints the whole manual as plain text: every option, key, mode and Ex command.
+It is the reference; this README is an overview.
 
 The sheet is drawn as a spreadsheet: column letters on top, row numbers on the left, a grid,
 and the first row kept on screen as a header. Each column is as wide as its widest text, up
@@ -108,6 +112,7 @@ tab-separated lines, which paste into any spreadsheet.
 | `search.rs` | Matching and finding text. |
 | `ui.rs` | Drawing with ratatui. |
 | `main.rs` | Arguments, the terminal and the event loop. |
+| `manual.txt` | The manual `pln manual` prints. Keep it in step with the keys. |
 
 The grammar is the extension point. A new motion is a `Motion` variant, a case in
 `keys::motion` and one in `App::motion_target`; every operator then works with it. A new
