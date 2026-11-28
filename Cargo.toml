@@ -1,11 +1,18 @@
 [package]
-name = "pln"
+name = "pln-viewer"
 version = "0.1.0"
 edition = "2024"
 rust-version = "1.88"
 description = "A modal, vim-like spreadsheet viewer for the terminal"
 license = "MIT"
 readme = "README.md"
+repository = "https://github.com/gustavofsantos/pln"
+keywords = ["csv", "tsv", "spreadsheet", "terminal", "vim"]
+categories = ["command-line-utilities"]
+
+[[bin]]
+name = "pln"
+path = "src/main.rs"
 
 [dependencies]
 # crossterm is used through `ratatui::crossterm`, so both always agree on its version.

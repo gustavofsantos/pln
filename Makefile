@@ -16,7 +16,7 @@ install:
 	cargo install --path . --locked --force --root '$(ROOT)'
 
 uninstall:
-	cargo uninstall pln --root '$(ROOT)'
+	cargo uninstall pln-viewer --root '$(ROOT)'
 
 test:
 	cargo test

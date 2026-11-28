@@ -3,6 +3,38 @@
 A modal, vim-like spreadsheet viewer for the terminal, written in Rust with
 [ratatui](https://ratatui.rs).
 
+[![CI](https://github.com/gustavofsantos/pln/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/gustavofsantos/pln/actions/workflows/ci.yml)
+
+## Install
+
+### Cargo from GitHub
+
+Requires Rust 1.88 or later.
+
+```sh
+cargo install --locked --git https://github.com/gustavofsantos/pln
+pln --version
+```
+
+Run `cargo uninstall pln-viewer` to remove it.
+
+### Release packages
+
+The first release will enable these installation commands as each channel goes live.
+
+| Channel | Command | Availability |
+|---|---|---|
+| Homebrew | `brew install gustavofsantos/tap/pln` | After the tap adds the formula |
+| mise | `mise use -g github:gustavofsantos/pln` | After the first GitHub release |
+| Cargo | `cargo install --locked pln-viewer` | After the first crates.io release |
+
+Homebrew and mise use the same prebuilt binaries for Linux (glibc 2.35 or later)
+and macOS (11 or later), on x86-64 and ARM64. You can also download your archive
+from [GitHub Releases](https://github.com/gustavofsantos/pln/releases) and verify
+its SHA-256 digest against the accompanying `SHA256SUMS` file.
+
+## Usage
+
 ```sh
 pln data.csv
 pln +120 report.tsv          # start on row 120
@@ -20,21 +52,6 @@ to a maximum (`--max-width`, 30 by default). Longer text wraps inside its cell, 
 grows to fit its tallest cell (up to `--max-lines`, 8 by default; a cell cut short ends with
 `…`), so the grid always lines up. Numbers are right-aligned. The line at the top shows the
 cell under the cursor and its whole text.
-
-## Install
-
-```sh
-make install                 # ~/.cargo/bin/pln
-make install PREFIX=~/.local # ~/.local/bin/pln
-make uninstall               # same PREFIX as the install
-```
-
-`make install` builds a release binary with `cargo install --locked` and puts it in
-`$PREFIX/bin`. Without `PREFIX`, cargo's own install root applies: `$CARGO_INSTALL_ROOT`,
-else `~/.cargo`.
-
-Other targets: `make build`, `make run ARGS="data.csv"`, `make test`, `make lint`,
-`make fmt`, `make check` (lint and tests, what CI runs) and `make clean`.
 
 ## Options
 
@@ -136,6 +153,9 @@ block; `V G :w rest.csv` writes the rows from the cursor to the end to a file.
 
 ## How it is built
 
+See [CONTRIBUTING.md](CONTRIBUTING.md) for local development and
+[RELEASING.md](RELEASING.md) for the release process.
+
 | Module | Responsibility |
 |---|---|
 | `sheet.rs` | Loading a delimited file into a grid of cells; delimiter guessing. |
@@ -163,4 +183,4 @@ make check
 
 ## License
 
-MIT
+[MIT](LICENSE)
