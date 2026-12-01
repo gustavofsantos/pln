@@ -8,6 +8,8 @@ pln data.csv
 pln +120 report.tsv          # start on row 120
 some-query | pln -           # read standard input
 pln -d ';' -w 40 export.csv  # semicolons, columns up to 40 cells wide
+pln diff old.csv new.csv     # what changed between two sheets
+git diff | pln diff          # the sheets a patch changes
 pln manual | less            # the full manual
 ```
 
@@ -134,11 +136,76 @@ block; `V G :w rest.csv` writes the rows from the cursor to the end to a file.
 | `Ctrl-g` | show the file, its size and the cursor's cell |
 | `Ctrl-l` | redraw the screen |
 
+## Comparing sheets
+
+`pln diff` shows what changed between two sheets, drawn as a sheet:
+
+```sh
+pln diff january.csv february.csv
+git diff | pln diff                   # a patch: git diff, git show, git log -p, diff -u
+pln diff -k id old.csv new.csv        # match rows by the id column, wherever they moved
+pln diff -T old.csv new.csv | less -R # as text, even on a terminal
+```
+
+In the viewer every row and column of both sheets is shown in order:
+
+| Mark | Meaning |
+|---|---|
+| `+` | A row added: green background. |
+| `-` | A row removed: red background, numbered as in the old sheet. |
+| `~` | A row changed: its changed cells are yellow and show `old → new`, the old text struck out in red and the new one in green. |
+
+A cell filled is green, a cell emptied red and struck out. A column added, removed or renamed
+has `+`, `-` or `~` before its letter. `]c` / `[c` go to the next / previous change,
+`:show old`, `:show new` and `:show both` choose what changed cells show, and the cell bar
+always shows both texts of the cell under the cursor. With a patch of several files,
+`:next` / `:prev` go from one to the other.
+
+Columns are matched by their header text, so a column moved, added or removed is found as
+such, and one renamed is found by its cells. Rows are matched as `diff` matches lines; a row
+removed and a row added in the same place are one row changed when they look alike (the same
+first cell, or at least half the cells the same). `--key COL` matches rows by a column
+instead.
+
+When the output is not a terminal (or with `-T`), the changes are written as text, in the
+spirit of `diff-so-fancy`: each change with a few rows around it (`-U N`), drawn as a small
+sheet of the header, the first column and the columns that changed, with the row's old and
+new numbers. Colors follow `--color auto|always|never`, git's pager and `NO_COLOR`.
+
+```
+         A                B                        C                  D        -E        +E
+  1 1 │ id  │ name                      │ city                 │ salary      │ fax │ email
+──────┼─────┼───────────────────────────┼──────────────────────┼─────────────┼─────┼─────────────
+~ 2 2 │   1 │ Ana Souza                 │ Natal                │ 4200 → 4500 │ 111 │ ana@x.com
+  3 3 │   2 │ Bruno Lima                │ Recife               │        3900 │ 222 │ bruno@x.com
+- 4   │   3 │ Carla Dias                │ Fortaleza            │        5100 │ 333 │
+~ 5 4 │   4 │ Davi Rocha                │ Salvador → São Paulo │        2800 │ 444 │ davi@x.com
++   5 │   5 │ Elisa Melo                │ Natal                │        6100 │     │ elisa@x.com
+```
+
+With git, as text in git's own pager for every changed `.csv`:
+
+```sh
+git config --global diff.sheet.command 'pln diff'
+echo '*.csv diff=sheet' >> .gitattributes
+```
+
+or in the viewer, one file at a time:
+
+```sh
+git config --global difftool.pln.cmd 'pln diff "$LOCAL" "$REMOTE"'
+git difftool -y -t pln -- data.csv
+```
+
 ## How it is built
 
 | Module | Responsibility |
 |---|---|
 | `sheet.rs` | Loading a delimited file into a grid of cells; delimiter guessing. |
+| `diff.rs` | Comparing two sheets: columns by header, rows by patience diff (or a key), rows edited paired up. |
+| `patch.rs` | Reading a unified diff into the hunks of each file, and comparing them. |
+| `diffview.rs` | A comparison laid out as one sheet for the viewer. |
+| `difftext.rs` | A comparison written as text with colors. |
 | `wrap.rs` | Display width and word wrapping of cell text. |
 | `layout.rs` | Column widths (computed once) and row heights (computed when a row is first drawn). |
 | `keys.rs` | The Normal mode grammar: `[count] command`, `[count] operator [count] motion`, `operator operator`, `operator i/a object`. |

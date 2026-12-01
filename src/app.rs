@@ -3,6 +3,7 @@
 
 use ratatui::crossterm::event::{KeyEvent, KeyModifiers, MouseButton, MouseEvent, MouseEventKind};
 
+use crate::diffview::DiffView;
 use crate::keys::{
     Command, Key, Motion, Object, Operator, Parse, Parser, Scroll, Target, VisualKind,
 };
@@ -120,6 +121,10 @@ pub struct App {
     summary: std::cell::RefCell<Option<(Rect, crate::number::Summary)>>,
     /// Colors derived from the terminal's background.
     pub theme: crate::theme::Theme,
+    /// The comparison shown, when the sheet is a diff of two.
+    pub diff: Option<DiffView>,
+    /// Set by `:next` (1) and `:prev` (-1) when several files are shown, for the loop.
+    pub goto_file: Option<isize>,
 }
 
 impl App {
@@ -149,7 +154,65 @@ impl App {
             last_visual: None,
             summary: std::cell::RefCell::new(None),
             theme: crate::theme::Theme::default(),
+            diff: None,
+            goto_file: None,
         }
+    }
+
+    /// A viewer of a comparison: its rows and columns laid out as one sheet.
+    pub fn with_diff(view: DiffView, limits: crate::layout::Limits, name: String) -> Self {
+        let sheet = view.sheet();
+        let layout = Layout::new(&sheet, limits);
+        let header = view.comparison.header;
+        let mut app = Self::new(sheet, layout, name, header);
+        app.diff = Some(view);
+        app
+    }
+
+    /// The number shown for a row: in a diff, the row's number in its file.
+    pub fn row_label(&self, row: usize) -> String {
+        match &self.diff {
+            Some(view) => view.row_label(row),
+            None => (row + 1).to_string(),
+        }
+    }
+
+    /// The letter shown for a column: in a diff, the column's letter in its file.
+    pub fn column_label(&self, column: usize) -> String {
+        match &self.diff {
+            Some(view) => view.column_label(column),
+            None => column_name(column),
+        }
+    }
+
+    /// The name of the cursor's cell, as `B12`.
+    pub fn cell_name(&self) -> String {
+        format!(
+            "{}{}",
+            self.column_label(self.cursor.1),
+            self.row_label(self.cursor.0)
+        )
+    }
+
+    /// `:show old|new|both`: which text changed cells of a diff show.
+    fn set_show(&mut self, show: crate::diffview::Show) {
+        let Some(view) = &mut self.diff else {
+            self.error("Not a diff: :show is for pln diff");
+            return;
+        };
+        view.show = show;
+        self.sheet = view.sheet();
+        self.layout = Layout::new(&self.sheet, self.layout.limits);
+        *self.summary.borrow_mut() = None;
+        self.say(format!(
+            "Changed cells show the {} text",
+            match show {
+                crate::diffview::Show::Both => "old and the new",
+                crate::diffview::Show::Old => "old",
+                crate::diffview::Show::New => "new",
+            }
+        ));
+        self.ensure_visible();
     }
 
     /// The first row that scrolls.
@@ -401,10 +464,22 @@ impl App {
             self.go_to_row(number);
             return;
         }
+        if let Some(what) = line.strip_prefix("show") {
+            match crate::diffview::Show::parse(what.trim()) {
+                Some(show) => self.set_show(show),
+                None => self.error("Show what: :show old, :show new or :show both"),
+            }
+            return;
+        }
         match line {
             "q" | "q!" | "qa" | "qa!" | "quit" | "x" | "wq" => self.quit = true,
+            "n" | "next" | "bn" => self.goto_file = Some(1),
+            "N" | "prev" | "previous" | "bp" => self.goto_file = Some(-1),
             "noh" | "nohl" | "nohlsearch" => self.highlight = false,
-            "$" => self.go_to_row(self.sheet.rows()),
+            "$" => {
+                self.cursor.0 = self.last_row();
+                self.ensure_visible();
+            }
             "w" | "w!" | "write" => self.error("Name a file: :w FILE writes the selected cells"),
             other => self.error(format!("Not a command: {other}")),
         }
@@ -488,14 +563,21 @@ impl App {
                 }
             }
             Command::ShowPosition => {
-                let text = format!(
-                    "\"{}\" {} rows, {} columns -- {}{}",
-                    self.name,
-                    self.sheet.rows(),
-                    self.sheet.columns(),
-                    column_name(self.cursor.1),
-                    self.cursor.0 + 1
-                );
+                let text = match &self.diff {
+                    Some(view) => format!(
+                        "\"{}\" {} -- {}",
+                        self.name,
+                        view.summary(),
+                        self.cell_name()
+                    ),
+                    None => format!(
+                        "\"{}\" {} rows, {} columns -- {}",
+                        self.name,
+                        self.sheet.rows(),
+                        self.sheet.columns(),
+                        self.cell_name()
+                    ),
+                };
                 self.say(text);
             }
         }
@@ -558,6 +640,15 @@ impl App {
     }
 
     fn go_to_row(&mut self, number: usize) {
+        if let Some(view) = &self.diff {
+            if let Some(row) = view.find_row(number) {
+                self.cursor.0 = row;
+                self.ensure_visible();
+            } else {
+                self.error(format!("No row {number} in the diff"));
+            }
+            return;
+        }
         self.cursor.0 = number.saturating_sub(1).min(self.last_row());
         self.ensure_visible();
     }
@@ -620,6 +711,28 @@ impl App {
             }
             Motion::SearchNext => self.search_target(false)?,
             Motion::SearchPrev => self.search_target(true)?,
+            Motion::NextChange | Motion::PrevChange => {
+                let Some(view) = &self.diff else {
+                    self.error("Not a diff: ]c and [c move between changes in pln diff");
+                    return None;
+                };
+                let backward = motion == Motion::PrevChange;
+                let Some(target) = view.next_change(row, n, backward) else {
+                    self.error(if backward {
+                        "No change above"
+                    } else {
+                        "No change below"
+                    });
+                    return None;
+                };
+                // Onto the first changed cell when the cursor's own did not change.
+                let column = if view.cell(target, column).0 == crate::diff::Change::Same {
+                    view.first_changed_column(target).unwrap_or(column)
+                } else {
+                    column
+                };
+                (target, column)
+            }
         })
     }
 
@@ -994,6 +1107,8 @@ fn linewise(motion: Motion) -> bool {
             | Motion::ScreenBottom
             | Motion::NextBlank
             | Motion::PrevBlank
+            | Motion::NextChange
+            | Motion::PrevChange
     )
 }
 
@@ -1057,6 +1172,65 @@ mod tests {
 
     fn ctrl(app: &mut App, c: char) {
         app.key(KeyEvent::new(KeyCode::Char(c), KeyModifiers::CONTROL));
+    }
+
+    fn diff_app() -> App {
+        let sheet = |t: &str| Sheet::parse(t.as_bytes(), b',').unwrap();
+        let comparison = crate::diff::Comparison::new(
+            sheet("id,v\n1,a\n2,b\n3,c\n4,d\n5,e\n"),
+            sheet("id,v\n1,A\n2,b\n4,d\n5,E\n6,f\n"),
+            &crate::diff::Options {
+                header: true,
+                key: None,
+            },
+        )
+        .unwrap();
+        let mut app = App::with_diff(DiffView::new(comparison), Limits::default(), "d".into());
+        app.viewport = Viewport {
+            height: 10,
+            width: 40,
+        };
+        app
+    }
+
+    #[test]
+    fn in_a_diff_bracket_c_goes_from_change_to_change() {
+        let mut app = diff_app();
+        // Rows: header, ~1, 2, -3, 4, ~5, +6.
+        assert_eq!(app.sheet.rows(), 7);
+        assert_eq!(app.cursor, (1, 0));
+        press(&mut app, "]c");
+        // Onto the changed cell when the cursor's did not change.
+        assert_eq!(app.cursor, (3, 0));
+        press(&mut app, "]c");
+        assert_eq!(app.cursor, (5, 1));
+        press(&mut app, "]c");
+        assert_eq!(app.cursor, (5, 1));
+        assert!(app.message.as_ref().is_some_and(|m| m.error));
+        press(&mut app, "2[c");
+        assert_eq!(app.cursor.0, 1);
+        // Rows are numbered as in their file: 6 is the new sheet's row 6.
+        press(&mut app, ":6\n");
+        assert_eq!(app.cursor.0, 6);
+        assert_eq!(app.row_label(6), "6");
+        assert_eq!(app.row_label(3), "4");
+        let mut plain = app_with(3, 3, true);
+        press(&mut plain, "]c");
+        assert!(plain.message.as_ref().is_some_and(|m| m.error));
+    }
+
+    #[test]
+    fn show_picks_the_text_of_changed_cells() {
+        let mut app = diff_app();
+        assert_eq!(app.sheet.cell(1, 1), "a → A");
+        press(&mut app, ":show new\n");
+        assert_eq!(app.sheet.cell(1, 1), "A");
+        press(&mut app, ":show old\n");
+        assert_eq!(app.sheet.cell(1, 1), "a");
+        press(&mut app, ":show nope\n");
+        assert!(app.message.as_ref().is_some_and(|m| m.error));
+        press(&mut app, ":next\n");
+        assert_eq!(app.goto_file, Some(1));
     }
 
     #[test]

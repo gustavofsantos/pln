@@ -6,6 +6,8 @@ NAME
 SYNOPSIS
     pln [OPTIONS] [+ROW] FILE
     pln [OPTIONS] [+ROW] -
+    pln diff [OPTIONS] OLD NEW
+    pln diff [OPTIONS] [PATCH | -]
     pln manual
     pln --help | --version
 
@@ -19,11 +21,15 @@ DESCRIPTION
     selects cells, SEARCH mode reads a search after / or ?, and COMMAND
     mode reads a command after :.
 
+    `pln diff` compares two sheets, or reads a patch such as `git diff`
+    prints, and shows what changed: in the viewer, or as text when the
+    output is not a terminal. See DIFF.
+
     `pln manual` prints this manual. Read it with a pager:
 
         pln manual | less
 
-    A file named `manual` opens with `pln ./manual`.
+    A file named `manual` or `diff` opens with `pln ./manual`, `pln ./diff`.
 
 OPTIONS
     +ROW
@@ -176,6 +182,12 @@ NORMAL MODE
 
     See VISUAL MODE.
 
+  Diffs
+    ]c  [c                 The next, previous change of a diff: the first
+                           row of a block of rows added, removed or
+                           changed. With a count, that many blocks. The
+                           cursor goes to a changed cell of the row.
+
   Other
     :                      Open COMMAND mode.
     q  ZZ  ZQ              Quit.
@@ -285,9 +297,94 @@ COMMAND MODE
                            ~/ is the home folder. An existing FILE is
                            not replaced.
     :w! FILE               The same, replacing FILE if it exists.
+    :show both|old|new     In a diff, what a changed cell shows: both
+                           texts (old → new, the default), the old one
+                           or the new one.
+    :n  :next  :N  :prev   In a diff of several files, the next and the
+                           previous file.
 
     :'<,'>w FILE, which : from VISUAL mode starts, is the same as
     :w FILE.
+
+DIFF
+    pln diff OLD NEW compares two sheets. pln diff PATCH, or pln diff
+    with a patch on standard input, shows the files a unified diff
+    changes (diff -u, git diff, git show, git log -p). When a patch
+    changes sheets (.csv .tsv .tab .psv) and other files, only the
+    sheets are shown.
+
+        pln diff january.csv february.csv
+        git diff | pln diff
+        git show HEAD~2 -- data/sales.csv | pln diff
+        pln diff -T old.csv new.csv | less -R
+
+    Columns are matched by their header text, so a column moved, added
+    or removed is found as such; a column renamed is found by its cells
+    being mostly the same. With -H, or a patch whose hunks do not start
+    at the first line, columns are matched by position.
+
+    Rows are matched as diff matches lines. A row removed and a row added
+    in the same place are one row changed when they look alike: the same
+    text in the first column, or at least half the cells the same. With
+    --key COL rows are matched by the text of that column instead,
+    wherever they are, so rows sorted differently still match. COL is a
+    header name, a letter (C) or a number from 1.
+
+  In the viewer
+    Every row and column of both sheets is shown, in order. A mark
+    before the row number tells what happened to the row:
+
+    +                      Added: the row has a green background.
+    -                      Removed: a red background, with its number
+                           in the old sheet.
+    ~                      Changed: its changed cells have a yellow
+                           background and show old → new, the old text
+                           struck out in red, the new one in green.
+
+    A cell filled where it was empty is green; a cell emptied is red and
+    struck out. A column added, removed or renamed has +, - or ~ before
+    its letter. Rows are numbered, and columns lettered, as in the new
+    sheet; a removed one as in the old sheet. :N goes to row N so
+    numbered. In a patch, ⋯ stands for rows the patch leaves out.
+
+    The cell bar shows the old and new text of the cell under the
+    cursor, whatever :show says. Ctrl-g sums up the changes. ]c and [c
+    go from change to change.
+
+  As text
+    When the output is not a terminal, or with -T, pln diff writes the
+    changes as text: a summary, then each change with --context rows
+    around it, drawn as a small sheet with the header on top. Only the
+    first column and the columns that changed are shown; ⋯ stands for
+    those left out. Each row has a mark, its number in the old sheet and
+    in the new one.
+
+    Colors are used on a terminal, under git's pager, or with --color
+    always, unless NO_COLOR is set. Without colors, a cell filled shows
+    as → text and a cell emptied as text →.
+
+  Options
+    -k, --key COL          Match rows by the text of column COL.
+    -T, --text             Write text even to a terminal.
+    -U, --context N        Unchanged rows around a change, in the text.
+                           Default 2.
+    --color WHEN           auto (the default), always or never.
+
+    -d, -H, -w, -l and -t work as for a sheet.
+
+  With git
+    To see a sheet's diff in pln from git, as text in git's pager:
+
+        git config --global diff.sheet.command 'pln diff'
+        echo '*.csv diff=sheet' >> .gitattributes
+
+    git diff then runs pln diff for every changed .csv file. In the
+    viewer, one file at a time:
+
+        git config --global difftool.pln.cmd 'pln diff "$LOCAL" "$REMOTE"'
+        git difftool -y -t pln -- data.csv
+
+    Or any patch: git diff | pln diff, git log -p -3 data.csv | pln diff.
 
 MOUSE
     Wheel                  Scroll three rows. The cursor stays on screen.
@@ -363,7 +460,8 @@ GITMASTER
 
 EXIT STATUS
     0 on success, 1 when the file cannot be read or parsed or the
-    terminal fails, 2 when the arguments are wrong.
+    terminal fails, 2 when the arguments are wrong. pln diff exits with
+    0 whether or not the sheets differ, as git wants of a diff program.
 
 SEE ALSO
     vim(1), less(1)

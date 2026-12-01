@@ -20,14 +20,25 @@ impl Sheet {
     /// Parses delimited text. Records may have different lengths and quoted fields may span
     /// lines.
     pub fn parse(text: &[u8], delimiter: u8) -> Result<Self, csv::Error> {
+        Self::parse_numbered(text, delimiter).map(|(sheet, _)| sheet)
+    }
+
+    /// As `parse`, with the line of the text each row starts on, from 1. A quoted field that
+    /// spans lines makes the next row start further down.
+    pub fn parse_numbered(text: &[u8], delimiter: u8) -> Result<(Self, Vec<usize>), csv::Error> {
         let mut reader = csv::ReaderBuilder::new()
             .delimiter(delimiter)
             .has_headers(false)
             .flexible(true)
             .from_reader(text);
         let mut rows = Vec::new();
+        let mut lines = Vec::new();
         for record in reader.byte_records() {
             let record = record?;
+            let line = record.position().map_or(lines.len() + 1, |p| {
+                usize::try_from(p.line()).unwrap_or(usize::MAX)
+            });
+            lines.push(line);
             rows.push(
                 record
                     .iter()
@@ -35,7 +46,7 @@ impl Sheet {
                     .collect(),
             );
         }
-        Ok(Self::from_rows(rows))
+        Ok((Self::from_rows(rows), lines))
     }
 
     /// Reads `path` (`-` is standard input). The delimiter is `delimiter` when given, else the
@@ -56,6 +67,11 @@ impl Sheet {
             .or_else(|| delimiter_for_extension(path))
             .unwrap_or_else(|| sniff_delimiter(text));
         Self::parse(text, delimiter).map_err(|e| format!("cannot parse {}: {e}", path.display()))
+    }
+
+    /// The rows, as they were read.
+    pub fn into_rows(self) -> Vec<Vec<String>> {
+        self.rows
     }
 
     pub fn rows(&self) -> usize {
@@ -80,7 +96,7 @@ impl Sheet {
     }
 }
 
-fn delimiter_for_extension(path: &Path) -> Option<u8> {
+pub fn delimiter_for_extension(path: &Path) -> Option<u8> {
     let extension = path.extension()?.to_str()?.to_ascii_lowercase();
     match extension.as_str() {
         "tsv" | "tab" => Some(b'\t'),

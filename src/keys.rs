@@ -90,6 +90,9 @@ pub enum Motion {
     /// `n`, `N`: the next and previous match of the last search.
     SearchNext,
     SearchPrev,
+    /// `]c`, `[c`: the start of the next and previous change of a diff.
+    NextChange,
+    PrevChange,
 }
 
 /// What an operator does with the cells it covers.
@@ -398,6 +401,15 @@ fn motion(keys: &[Key]) -> Option<Result<Motion, ()>> {
         Key::Char('{') => one(Motion::PrevBlank),
         Key::Char('n') => one(Motion::SearchNext),
         Key::Char('N') => one(Motion::SearchPrev),
+        Key::Char(c @ (']' | '[')) => match keys.get(1) {
+            None => Some(Err(())),
+            Some(Key::Char('c')) if keys.len() == 2 => Some(Ok(if *c == ']' {
+                Motion::NextChange
+            } else {
+                Motion::PrevChange
+            })),
+            _ => None,
+        },
         Key::Char('g') => match keys.get(1) {
             None => Some(Err(())),
             Some(Key::Char('g')) if keys.len() == 2 => Some(Ok(Motion::FirstRow)),
@@ -498,6 +510,8 @@ mod tests {
         assert_eq!(run("5G"), moved(Motion::LastRow, Some(5)));
         assert_eq!(run("0"), moved(Motion::FirstColumn, None));
         assert_eq!(run("10l"), moved(Motion::Right, Some(10)));
+        assert_eq!(run("]c"), moved(Motion::NextChange, None));
+        assert_eq!(run("2[c"), moved(Motion::PrevChange, Some(2)));
     }
 
     #[test]
