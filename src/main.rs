@@ -12,6 +12,7 @@ mod search;
 mod sheet;
 mod theme;
 mod ui;
+mod workbook;
 mod wrap;
 
 use std::io::{self, IsTerminal, Read, Write};
@@ -35,7 +36,8 @@ Usage: pln [options] [+ROW] FILE
        pln diff [options] [PATCH]    Show a unified diff (git diff | pln diff)
        pln manual                    Print the full manual (pln manual | less)
 
-FILE is a CSV or TSV file, or - for standard input.
+FILE is a CSV or TSV file, a workbook (.xlsx, .xlsm, .xlsb, .xls, .ods),
+or - for standard input.
 
 Options:
   +ROW                 Start on row ROW
@@ -262,26 +264,50 @@ fn main() -> ExitCode {
             return ExitCode::from(2);
         }
     };
-    let sheet = match Sheet::load(&options.file, options.delimiter) {
-        Ok(sheet) => sheet,
+    let sheets = match Sheet::load(&options.file, options.delimiter) {
+        Ok(sheets) => sheets,
         Err(error) => {
             eprintln!("pln: {error}");
             return ExitCode::FAILURE;
         }
     };
-    let name = if options.file.as_os_str() == "-" {
+    let file = if options.file.as_os_str() == "-" {
         "[stdin]".to_owned()
     } else {
         options.file.display().to_string()
     };
-    let layout = Layout::new(&sheet, options.limits);
-    let mut app = App::new(sheet, layout, name, options.header);
     // Asked before the terminal is taken over: the answer comes back as input.
-    app.theme = theme::Theme::detect(options.theme);
-    if let Some(row) = options.row {
-        app.ex(&row.to_string());
-    }
-    match run(std::slice::from_mut(&mut app)) {
+    let theme = theme::Theme::detect(options.theme);
+    let count = sheets.len();
+    let what = if sheets[0].0.is_some() {
+        "worksheet"
+    } else {
+        "file"
+    };
+    let mut apps: Vec<App> = sheets
+        .into_iter()
+        .enumerate()
+        .map(|(i, (worksheet, sheet))| {
+            let name = match worksheet {
+                Some(worksheet) if count > 1 => format!("{file} [{worksheet}] ({}/{count})", i + 1),
+                Some(worksheet) => format!("{file} [{worksheet}]"),
+                None => file.clone(),
+            };
+            let layout = Layout::new(&sheet, options.limits);
+            let mut app = App::new(sheet, layout, name, options.header);
+            app.theme = theme;
+            if count > 1 {
+                app.say(format!(
+                    "{count} worksheets: :n and :N go to the next and previous one"
+                ));
+            }
+            if let Some(row) = options.row {
+                app.ex(&row.to_string());
+            }
+            app
+        })
+        .collect();
+    match run(&mut apps, what) {
         Ok(()) => ExitCode::SUCCESS,
         Err(error) => {
             eprintln!("pln: {error}");
@@ -368,7 +394,7 @@ fn diff_main(options: &DiffOptions) -> ExitCode {
             app
         })
         .collect();
-    match run(&mut apps) {
+    match run(&mut apps, "file") {
         Ok(()) => ExitCode::SUCCESS,
         Err(error) => {
             eprintln!("pln: {error}");
@@ -383,16 +409,47 @@ fn compare(options: &DiffOptions) -> Result<Vec<(String, diff::Comparison)>, Str
         header: options.header,
         key: options.key.clone(),
     };
-    let sheets = |old: &PathBuf, new: &PathBuf| -> Result<diff::Comparison, String> {
-        let old = Sheet::load(old, options.delimiter)?;
-        let new = Sheet::load(new, options.delimiter)?;
-        diff::Comparison::new(old, new, &compare_options)
+    // Two sheets compare as they are; two workbooks compare worksheet by worksheet, matched
+    // by name.
+    let sheets = |old: &PathBuf, new: &PathBuf, title: String| {
+        let mut old = Sheet::load(old, options.delimiter)?;
+        let mut new = Sheet::load(new, options.delimiter)?;
+        match_unnamed(&mut old, &mut new);
+        if let ([(_, old)], [(_, new)]) = (&old[..], &new[..]) {
+            let comparison = diff::Comparison::new(old.clone(), new.clone(), &compare_options)?;
+            return Ok(vec![(title, comparison)]);
+        }
+        let mut names: Vec<Option<String>> = old.iter().map(|(name, _)| name.clone()).collect();
+        for (name, _) in &new {
+            if !names.contains(name) {
+                names.push(name.clone());
+            }
+        }
+        let find = |sheets: &[(Option<String>, Sheet)], name: &Option<String>| {
+            sheets
+                .iter()
+                .find(|(n, _)| n == name)
+                .map(|(_, sheet)| sheet.clone())
+                .unwrap_or_default()
+        };
+        names
+            .iter()
+            .map(|name| {
+                let comparison =
+                    diff::Comparison::new(find(&old, name), find(&new, name), &compare_options)?;
+                let title = match name {
+                    Some(name) => format!("{title} [{name}]"),
+                    None => title.clone(),
+                };
+                Ok((title, comparison))
+            })
+            .collect::<Result<Vec<_>, String>>()
     };
     let inputs = &options.inputs;
     match inputs.len() {
         2 => {
             let title = format!("{} → {}", inputs[0].display(), inputs[1].display());
-            Ok(vec![(title, sheets(&inputs[0], &inputs[1])?)])
+            sheets(&inputs[0], &inputs[1], title)
         }
         // git's external diff: path old-file old-hex old-mode new-file new-hex new-mode, and
         // for a rename the new path and a description.
@@ -402,7 +459,7 @@ fn compare(options: &DiffOptions) -> Result<Vec<(String, diff::Comparison)>, Str
             } else {
                 inputs[0].display().to_string()
             };
-            Ok(vec![(title, sheets(&inputs[1], &inputs[4])?)])
+            sheets(&inputs[1], &inputs[4], title)
         }
         _ => {
             let path = inputs
@@ -443,6 +500,26 @@ fn compare(options: &DiffOptions) -> Result<Vec<(String, diff::Comparison)>, Str
     }
 }
 
+/// Readies the sheets of a comparison where one side is a delimited file and the other a
+/// workbook. An empty file, such as the /dev/null git gives for a file it adds or deletes, has
+/// no worksheet; any other takes the name of the workbook's first worksheet, to compare with it.
+fn match_unnamed(old: &mut Vec<(Option<String>, Sheet)>, new: &mut Vec<(Option<String>, Sheet)>) {
+    fn ready(this: &mut Vec<(Option<String>, Sheet)>, other: &[(Option<String>, Sheet)]) {
+        let Some(first) = other.first().and_then(|(name, _)| name.clone()) else {
+            return;
+        };
+        if let [(name @ None, sheet)] = &mut this[..] {
+            if sheet.rows() == 0 {
+                this.clear();
+            } else {
+                *name = Some(first);
+            }
+        }
+    }
+    ready(old, new);
+    ready(new, old);
+}
+
 /// Whether a path names a delimited file by its extension.
 fn is_sheet(path: &str) -> bool {
     std::path::Path::new(path)
@@ -456,16 +533,21 @@ fn is_sheet(path: &str) -> bool {
 }
 
 /// Runs the viewer on `apps`, one at a time: `:next` and `:prev` go from one to the other.
-fn run(apps: &mut [App]) -> io::Result<()> {
+fn run(apps: &mut [App], what: &str) -> io::Result<()> {
     let mut terminal = ratatui::init();
     execute!(io::stdout(), EnableMouseCapture)?;
-    let result = event_loop(&mut terminal, apps);
+    let result = event_loop(&mut terminal, apps, what);
     let _ = execute!(io::stdout(), DisableMouseCapture);
     ratatui::restore();
     result
 }
 
-fn event_loop(terminal: &mut ratatui::DefaultTerminal, apps: &mut [App]) -> io::Result<()> {
+/// `what` names the things `apps` show, for the messages at the ends: file or worksheet.
+fn event_loop(
+    terminal: &mut ratatui::DefaultTerminal,
+    apps: &mut [App],
+    what: &str,
+) -> io::Result<()> {
     let mut current = 0;
     loop {
         let app = &mut apps[current];
@@ -493,9 +575,9 @@ fn event_loop(terminal: &mut ratatui::DefaultTerminal, apps: &mut [App]) -> io::
                     let name = apps[current].name.clone();
                     apps[current].say(name);
                 }
-                None if apps.len() == 1 => apps[current].error("Only one file"),
-                None if step > 0 => apps[current].error("This is the last file"),
-                None => apps[current].error("This is the first file"),
+                None if apps.len() == 1 => apps[current].error(format!("Only one {what}")),
+                None if step > 0 => apps[current].error(format!("This is the last {what}")),
+                None => apps[current].error(format!("This is the first {what}")),
             }
         }
     }
