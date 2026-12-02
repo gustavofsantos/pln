@@ -1,7 +1,9 @@
-//! The data of a spreadsheet: a grid of text cells read from a delimited file.
+//! The data of a spreadsheet: a grid of text cells read from a delimited file or a workbook.
 
 use std::io::Read;
 use std::path::Path;
+
+use crate::workbook;
 
 /// A rectangular view over the records of a file. Short records read as if padded with empty
 /// cells, so every row has `columns()` cells.
@@ -49,9 +51,10 @@ impl Sheet {
         Ok((Self::from_rows(rows), lines))
     }
 
-    /// Reads `path` (`-` is standard input). The delimiter is `delimiter` when given, else the
-    /// one the extension names (`.tsv`, `.tab`), else the one the first line suggests.
-    pub fn load(path: &Path, delimiter: Option<u8>) -> Result<Self, String> {
+    /// Reads `path` (`-` is standard input): each worksheet of a workbook, with its name, or
+    /// the one sheet of a delimited file, with no name. The delimiter is `delimiter` when given,
+    /// else the one the extension names (`.tsv`, `.tab`), else the one the first line suggests.
+    pub fn load(path: &Path, delimiter: Option<u8>) -> Result<Vec<(Option<String>, Self)>, String> {
         let mut bytes = Vec::new();
         if path.as_os_str() == "-" {
             std::io::stdin()
@@ -61,12 +64,23 @@ impl Sheet {
             bytes =
                 std::fs::read(path).map_err(|e| format!("cannot read {}: {e}", path.display()))?;
         }
+        if workbook::has_extension(path)
+            || (delimiter_for_extension(path).is_none() && workbook::looks_like(&bytes))
+        {
+            let worksheets = workbook::read(path, bytes)?;
+            return Ok(worksheets
+                .into_iter()
+                .map(|w| (Some(w.name), w.sheet))
+                .collect());
+        }
         // A UTF-8 byte order mark is not part of the first cell.
         let text = bytes.strip_prefix(b"\xEF\xBB\xBF").unwrap_or(&bytes);
         let delimiter = delimiter
             .or_else(|| delimiter_for_extension(path))
             .unwrap_or_else(|| sniff_delimiter(text));
-        Self::parse(text, delimiter).map_err(|e| format!("cannot parse {}: {e}", path.display()))
+        let sheet = Self::parse(text, delimiter)
+            .map_err(|e| format!("cannot parse {}: {e}", path.display()))?;
+        Ok(vec![(None, sheet)])
     }
 
     /// The rows, as they were read.

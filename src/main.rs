@@ -599,7 +599,7 @@ mod tests {
         assert_eq!(options.color, Color::Never);
         assert!(options.text);
         assert_eq!(options.delimiter, Some(b';'));
-        assert!(diff("diff").inputs.is_empty());
+        assert_eq!(diff("diff").inputs, Vec::<PathBuf>::new());
         assert_eq!(diff("diff -").inputs, [PathBuf::from("-")]);
         assert_eq!(diff("diff p /tmp/a 1 100644 b 2 100644").inputs.len(), 7);
         assert!(args("diff a b c").is_err());

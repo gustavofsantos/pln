@@ -13,6 +13,7 @@ ratatui = { version = "0.30", default-features = false, features = ["crossterm"]
 csv = "1"
 unicode-width = "0.2"
 terminal-colorsaurus = "1"
+calamine = { version = "0.38.0", default-features = false }
 
 [lints.clippy]
 pedantic = { level = "warn", priority = -1 }

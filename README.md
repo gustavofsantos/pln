@@ -5,10 +5,12 @@ A modal, vim-like spreadsheet viewer for the terminal, written in Rust with
 
 ```sh
 pln data.csv
+pln budget.xlsx              # a workbook: :n / :N go from worksheet to worksheet
 pln +120 report.tsv          # start on row 120
 some-query | pln -           # read standard input
 pln -d ';' -w 40 export.csv  # semicolons, columns up to 40 cells wide
 pln diff old.csv new.csv     # what changed between two sheets
+pln diff old.xlsx new.xlsx   # … or two workbooks, worksheet by worksheet
 git diff | pln diff          # the sheets a patch changes
 pln manual | less            # the full manual
 ```
@@ -22,6 +24,15 @@ to a maximum (`--max-width`, 30 by default). Longer text wraps inside its cell, 
 grows to fit its tallest cell (up to `--max-lines`, 8 by default; a cell cut short ends with
 `…`), so the grid always lines up. Numbers are right-aligned. The line at the top shows the
 cell under the cursor and its whole text.
+
+## Workbooks
+
+Excel workbooks (`.xlsx`, `.xlsm`, `.xlsb`, `.xls`) and OpenDocument spreadsheets (`.ods`)
+open one worksheet at a time: `:n` / `:N` go to the next / previous one, and the status line
+names the one shown (`budget.xlsx [Sales] (1/3)`). Cells stay where the workbook has them, so
+C3 is C3 in pln too. Each cell shows its value: numbers to 15 significant digits, dates in
+ISO 8601 (`2026-12-02 14:30:00`), `TRUE`/`FALSE`, errors such as `#DIV/0!`, and for a formula
+the value the spreadsheet program last saved. pln computes nothing and shows no styles.
 
 ## Install
 
@@ -159,7 +170,8 @@ A cell filled is green, a cell emptied red and struck out. A column added, remov
 has `+`, `-` or `~` before its letter. `]c` / `[c` go to the next / previous change,
 `:show old`, `:show new` and `:show both` choose what changed cells show, and the cell bar
 always shows both texts of the cell under the cursor. With a patch of several files,
-`:next` / `:prev` go from one to the other.
+`:next` / `:prev` go from one to the other. Two workbooks are compared worksheet by worksheet,
+matched by name; git sees workbooks as binary, so compare the files rather than a patch.
 
 Columns are matched by their header text, so a column moved, added or removed is found as
 such, and one renamed is found by its cells. Rows are matched as `diff` matches lines; a row
@@ -202,6 +214,7 @@ git difftool -y -t pln -- data.csv
 | Module | Responsibility |
 |---|---|
 | `sheet.rs` | Loading a delimited file into a grid of cells; delimiter guessing. |
+| `workbook.rs` | Reading the worksheets of a workbook (with calamine) as grids of text cells. |
 | `diff.rs` | Comparing two sheets: columns by header, rows by patience diff (or a key), rows edited paired up. |
 | `patch.rs` | Reading a unified diff into the hunks of each file, and comparing them. |
 | `diffview.rs` | A comparison laid out as one sheet for the viewer. |
