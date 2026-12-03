@@ -1,7 +1,9 @@
-//! The data of a spreadsheet: a grid of text cells read from a delimited file.
+//! The data of a spreadsheet: a grid of text cells read from a delimited file or a workbook.
 
 use std::io::Read;
 use std::path::Path;
+
+use crate::workbook;
 
 /// A rectangular view over the records of a file. Short records read as if padded with empty
 /// cells, so every row has `columns()` cells.
@@ -20,14 +22,25 @@ impl Sheet {
     /// Parses delimited text. Records may have different lengths and quoted fields may span
     /// lines.
     pub fn parse(text: &[u8], delimiter: u8) -> Result<Self, csv::Error> {
+        Self::parse_numbered(text, delimiter).map(|(sheet, _)| sheet)
+    }
+
+    /// As `parse`, with the line of the text each row starts on, from 1. A quoted field that
+    /// spans lines makes the next row start further down.
+    pub fn parse_numbered(text: &[u8], delimiter: u8) -> Result<(Self, Vec<usize>), csv::Error> {
         let mut reader = csv::ReaderBuilder::new()
             .delimiter(delimiter)
             .has_headers(false)
             .flexible(true)
             .from_reader(text);
         let mut rows = Vec::new();
+        let mut lines = Vec::new();
         for record in reader.byte_records() {
             let record = record?;
+            let line = record.position().map_or(lines.len() + 1, |p| {
+                usize::try_from(p.line()).unwrap_or(usize::MAX)
+            });
+            lines.push(line);
             rows.push(
                 record
                     .iter()
@@ -35,12 +48,13 @@ impl Sheet {
                     .collect(),
             );
         }
-        Ok(Self::from_rows(rows))
+        Ok((Self::from_rows(rows), lines))
     }
 
-    /// Reads `path` (`-` is standard input). The delimiter is `delimiter` when given, else the
-    /// one the extension names (`.tsv`, `.tab`), else the one the first line suggests.
-    pub fn load(path: &Path, delimiter: Option<u8>) -> Result<Self, String> {
+    /// Reads `path` (`-` is standard input): each worksheet of a workbook, with its name, or
+    /// the one sheet of a delimited file, with no name. The delimiter is `delimiter` when given,
+    /// else the one the extension names (`.tsv`, `.tab`), else the one the first line suggests.
+    pub fn load(path: &Path, delimiter: Option<u8>) -> Result<Vec<(Option<String>, Self)>, String> {
         let mut bytes = Vec::new();
         if path.as_os_str() == "-" {
             std::io::stdin()
@@ -50,12 +64,28 @@ impl Sheet {
             bytes =
                 std::fs::read(path).map_err(|e| format!("cannot read {}: {e}", path.display()))?;
         }
+        if workbook::has_extension(path)
+            || (delimiter_for_extension(path).is_none() && workbook::looks_like(&bytes))
+        {
+            let worksheets = workbook::read(path, bytes)?;
+            return Ok(worksheets
+                .into_iter()
+                .map(|w| (Some(w.name), w.sheet))
+                .collect());
+        }
         // A UTF-8 byte order mark is not part of the first cell.
         let text = bytes.strip_prefix(b"\xEF\xBB\xBF").unwrap_or(&bytes);
         let delimiter = delimiter
             .or_else(|| delimiter_for_extension(path))
             .unwrap_or_else(|| sniff_delimiter(text));
-        Self::parse(text, delimiter).map_err(|e| format!("cannot parse {}: {e}", path.display()))
+        let sheet = Self::parse(text, delimiter)
+            .map_err(|e| format!("cannot parse {}: {e}", path.display()))?;
+        Ok(vec![(None, sheet)])
+    }
+
+    /// The rows, as they were read.
+    pub fn into_rows(self) -> Vec<Vec<String>> {
+        self.rows
     }
 
     pub fn rows(&self) -> usize {
@@ -80,7 +110,7 @@ impl Sheet {
     }
 }
 
-fn delimiter_for_extension(path: &Path) -> Option<u8> {
+pub fn delimiter_for_extension(path: &Path) -> Option<u8> {
     let extension = path.extension()?.to_str()?.to_ascii_lowercase();
     match extension.as_str() {
         "tsv" | "tab" => Some(b'\t'),

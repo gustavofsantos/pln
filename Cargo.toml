@@ -10,9 +10,15 @@ readme = "README.md"
 [dependencies]
 # crossterm is used through `ratatui::crossterm`, so both always agree on its version.
 ratatui = { version = "0.30", default-features = false, features = ["crossterm"] }
+# Not used directly: turns on use-dev-tty in ratatui's crossterm, which then reads keys from
+# /dev/tty with poll/select instead of mio. On macOS mio uses kqueue, which cannot watch a
+# terminal, so with a pipe on standard input (`cmd | pln -`) no key could be read
+# ("Failed to initialize input reader"). The version must stay the one ratatui uses.
+crossterm = { version = "0.29", default-features = false, features = ["use-dev-tty"] }
 csv = "1"
 unicode-width = "0.2"
 terminal-colorsaurus = "1"
+calamine = { version = "0.38.0", default-features = false }
 
 [lints.clippy]
 pedantic = { level = "warn", priority = -1 }

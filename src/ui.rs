@@ -8,6 +8,8 @@ use ratatui::layout::{Position, Rect};
 use ratatui::style::{Color, Modifier, Style};
 
 use crate::app::{App, Hits, Mode, PeekPage, Viewport};
+use crate::diff::{Change, Part};
+use crate::diffview::Show;
 use crate::keys::VisualKind;
 use crate::search::Query;
 use crate::sheet::column_name;
@@ -255,7 +257,12 @@ fn place_columns(app: &App, start: u16, right: u16) -> Vec<Placed> {
 /// same width, so it is wide enough for the longest name (`ZZ999`), and the grid line of the
 /// cell bar lines up with the one of the rows.
 fn gutter_width(app: &App) -> u16 {
-    let digits = app.sheet.rows().max(1).to_string().len();
+    let largest = app.diff.as_ref().map_or(0, |view| {
+        let c = &view.comparison;
+        let last = |numbers: &[usize]| numbers.iter().copied().max().unwrap_or(0);
+        last(&c.old_numbers).max(last(&c.new_numbers))
+    });
+    let digits = app.sheet.rows().max(largest).max(1).to_string().len();
     let letters = column_name(app.sheet.columns().saturating_sub(1)).len();
     u16::try_from(letters + digits + 3).unwrap_or(u16::MAX)
 }
@@ -272,50 +279,123 @@ fn draw_cell_bar(buf: &mut Buffer, app: &App, area: Rect, gutter: u16) {
     let (row, column) = app.cursor;
     // Right-aligned, as the row numbers under it are.
     let inner = usize::from(gutter - 3);
-    let name = format!(
-        " {:>inner$} ",
-        format!("{}{}", column_name(column), row + 1)
-    );
-    buf.set_style(area, Style::new().bg(app.theme.stripe));
+    let name = format!(" {:>inner$} ", app.cell_name());
+    let bar = Style::new().bg(app.theme.stripe);
+    buf.set_style(area, bar);
     buf.set_string(area.x, area.y, &name, active_name(app).bg(app.theme.stripe));
     let x = area.x + gutter - 1;
     buf.set_string(x, area.y, "│ ", GRID.bg(app.theme.stripe));
-    let text: String = app
-        .sheet
-        .cell(row, column)
-        .chars()
+    let room = usize::from(area.right().saturating_sub(x + 2));
+    // In a diff: the cell's change, and a changed cell's old and new text whatever it shows.
+    let pieces: Vec<(String, Style)> = match &app.diff {
+        Some(view) if view.gap(row).is_some() => {
+            let text = match view.gap(row) {
+                Some(0) | None => "Rows the patch leaves out".to_owned(),
+                Some(n) => format!("{n} rows the patch leaves out"),
+            };
+            vec![(text, bar.add_modifier(Modifier::DIM))]
+        }
+        Some(view) => {
+            let (change, old, new) = view.cell(row, column);
+            buf.set_string(
+                area.x,
+                area.y,
+                mark(change).to_string(),
+                mark_style(app, change).bg(app.theme.stripe),
+            );
+            match change {
+                Change::Changed => vec![
+                    (
+                        one_line(old),
+                        bar.fg(app.theme.removed_text)
+                            .add_modifier(Modifier::CROSSED_OUT),
+                    ),
+                    (
+                        crate::diff::ARROW.to_owned(),
+                        bar.add_modifier(Modifier::DIM),
+                    ),
+                    (one_line(new), bar.fg(app.theme.added_text)),
+                ],
+                Change::Removed => vec![(one_line(old), bar.fg(app.theme.removed_text))],
+                Change::Added => vec![(one_line(new), bar.fg(app.theme.added_text))],
+                Change::Same => vec![(one_line(new), bar)],
+            }
+        }
+        None => vec![(one_line(app.sheet.cell(row, column)), bar)],
+    };
+    let mut at = x + 2;
+    let mut left = room;
+    for (text, style) in pieces {
+        if left == 0 {
+            break;
+        }
+        let shown = wrap::truncate(&text, left);
+        buf.set_stringn(at, area.y, &shown, left, style);
+        let used = wrap::width(&shown).min(left);
+        at += u16::try_from(used).unwrap_or(0);
+        left -= used;
+    }
+}
+
+/// A cell's text on one line: line breaks shown as `↵`, tabs and control characters as
+/// blanks.
+fn one_line(text: &str) -> String {
+    text.chars()
         .map(|c| match c {
             '\n' => '↵',
             '\t' => ' ',
             c if c.is_control() => ' ',
             c => c,
         })
-        .collect();
-    let room = usize::from(area.right().saturating_sub(x + 2));
-    buf.set_stringn(
-        x + 2,
-        area.y,
-        wrap::truncate(&text, room),
-        room,
-        Style::new().bg(app.theme.stripe),
-    );
+        .collect()
+}
+
+/// The mark of a change in front of a row or in the cell bar.
+fn mark(change: Change) -> char {
+    change.mark()
+}
+
+fn mark_style(app: &App, change: Change) -> Style {
+    let color = match change {
+        Change::Added => app.theme.added_text,
+        Change::Removed => app.theme.removed_text,
+        Change::Changed => app.theme.accent,
+        Change::Same => Color::Reset,
+    };
+    Style::new().fg(color).add_modifier(Modifier::BOLD)
 }
 
 fn draw_column_names(buf: &mut Buffer, app: &App, columns: &[Placed], x: u16, y: u16, gutter: u16) {
     buf.set_string(x, y, " ".repeat(usize::from(gutter - 1)), NAMES);
     buf.set_string(x + gutter - 1, y, "│", GRID);
     for placed in columns {
-        let name = column_name(placed.column);
+        let name = app.column_label(placed.column);
         let inner = usize::from(placed.width.saturating_sub(1));
-        let text = format!("{name:^inner$}");
         let in_selection = app
             .selection()
             .is_some_and(|(_, c)| (c.0..=c.1).contains(&placed.column));
-        let style = if placed.column == app.cursor.1 || in_selection {
+        let mut style = if placed.column == app.cursor.1 || in_selection {
             active_name(app)
         } else {
             NAMES
         };
+        // A column a diff added, removed or renamed: its mark and a tinted name.
+        let change = app
+            .diff
+            .as_ref()
+            .map_or(Change::Same, |view| view.column_change(placed.column));
+        let name = match change {
+            Change::Same => name,
+            change => {
+                style = style.patch(mark_style(app, change)).bg(match change {
+                    Change::Added => app.theme.added,
+                    Change::Removed => app.theme.removed,
+                    _ => app.theme.changed,
+                });
+                format!("{}{name}", mark(change))
+            }
+        };
+        let text = format!("{name:^inner$}");
         buf.set_stringn(placed.x, y, &text, inner, style);
         if placed.whole {
             buf.set_string(placed.x + placed.width - 1, y, "│", GRID);
@@ -350,30 +430,29 @@ fn draw_row(
     query: Option<&Query>,
 ) {
     let row = place.row;
+    if let Some(view) = &app.diff
+        && let Some(skipped) = view.gap(row)
+    {
+        draw_gap(buf, app, columns, place, skipped);
+        return;
+    }
     let is_header = app.header && row == 0;
     let mut base = if is_header { HEADER } else { Style::new() };
     if !is_header && row % 2 == 1 {
         base = base.bg(app.theme.stripe);
     }
-    // Row number, on the first line of the row.
-    let selection = app.selection();
-    let number_style =
-        if row == app.cursor.0 || selection.is_some_and(|(r, _)| (r.0..=r.1).contains(&row)) {
-            active_name(app)
-        } else {
-            NAMES
-        };
-    for line in 0..place.height {
-        let y = place.y + line;
-        let label = if line == 0 {
-            (row + 1).to_string()
-        } else {
-            String::new()
-        };
-        let digits = usize::from(place.gutter - 3);
-        buf.set_string(place.x, y, format!(" {label:>digits$} "), number_style);
-        buf.set_string(place.x + place.gutter - 1, y, "│", GRID);
+    let row_change = app
+        .diff
+        .as_ref()
+        .and_then(|view| view.row_change(row))
+        .unwrap_or(Change::Same);
+    match row_change {
+        Change::Added => base = base.bg(app.theme.added),
+        Change::Removed => base = base.bg(app.theme.removed),
+        _ => {}
     }
+    let selection = app.selection();
+    draw_row_number(buf, app, place, row_change);
     for placed in columns {
         let column = placed.column;
         let text = app.sheet.cell(row, column);
@@ -383,13 +462,25 @@ fn draw_row(
         let is_cursor = (row, column) == app.cursor;
         let selected = selection
             .is_some_and(|(r, c)| (r.0..=r.1).contains(&row) && (c.0..=c.1).contains(&column));
-        let style = if is_cursor {
-            base.patch(CURSOR)
-        } else if selected {
-            base.patch(SELECTED)
-        } else {
-            base
+        let (cell_change, old_text) = match &app.diff {
+            Some(view) => {
+                let (change, old, _) = view.cell(row, column);
+                (change, old)
+            }
+            None => (Change::Same, ""),
         };
+        let cell_base = diff_cell_style(app, base, row_change, cell_change);
+        let style = if is_cursor {
+            cell_base.patch(CURSOR)
+        } else if selected {
+            cell_base.patch(SELECTED)
+        } else {
+            cell_base
+        };
+        // A changed cell showing both texts: the old one struck out, the new one in green.
+        let parts = (cell_change == Change::Changed
+            && app.diff.as_ref().is_some_and(|v| v.show == Show::Both))
+        .then(|| crate::diff::split_both(&lines, old_text));
         let inner = usize::from(placed.width.saturating_sub(1));
         for line in 0..usize::from(place.height) {
             let y = place.y + u16::try_from(line).unwrap_or(u16::MAX);
@@ -398,6 +489,19 @@ fn draw_row(
             let (left, right) = if numeric { (padding, 0) } else { (0, padding) };
             let cell = format!(" {}{content}{} ", " ".repeat(left), " ".repeat(right));
             buf.set_stringn(placed.x, y, &cell, inner, style);
+            if let Some(parts) = &parts
+                && !is_cursor
+            {
+                let pieces = parts.get(line).map_or(&[][..], Vec::as_slice);
+                draw_halves(
+                    buf,
+                    app,
+                    (placed.x + 1, y),
+                    (left, inner - 1),
+                    pieces,
+                    style,
+                );
+            }
             if let Some(query) = query {
                 for (start, end) in query.ranges(content) {
                     let offset = 1 + left + wrap::width(&content[..start]);
@@ -422,6 +526,120 @@ fn draw_row(
                     GRID.bg(base.bg.unwrap_or(Color::Reset)),
                 );
             }
+        }
+    }
+}
+
+/// The row number, on the first line of the row, after the mark of its change in a diff.
+fn draw_row_number(buf: &mut Buffer, app: &App, place: &RowPlace, row_change: Change) {
+    let row = place.row;
+    let number_style = if row == app.cursor.0
+        || app
+            .selection()
+            .is_some_and(|(r, _)| (r.0..=r.1).contains(&row))
+    {
+        active_name(app)
+    } else {
+        NAMES
+    };
+    for line in 0..place.height {
+        let y = place.y + line;
+        let label = if line == 0 {
+            app.row_label(row)
+        } else {
+            String::new()
+        };
+        let digits = usize::from(place.gutter - 3);
+        buf.set_string(place.x, y, format!(" {label:>digits$} "), number_style);
+        if line == 0 && row_change != Change::Same {
+            buf.set_string(
+                place.x,
+                y,
+                mark(row_change).to_string(),
+                mark_style(app, row_change),
+            );
+        }
+        buf.set_string(place.x + place.gutter - 1, y, "│", GRID);
+    }
+}
+
+/// The style of a cell of a diff: tinted where a cell was added, removed or changed in a row
+/// that both sheets have (a whole row added or removed is tinted already).
+fn diff_cell_style(app: &App, base: Style, row: Change, cell: Change) -> Style {
+    if matches!(row, Change::Added | Change::Removed) {
+        return base;
+    }
+    match cell {
+        Change::Added => base.bg(app.theme.added),
+        Change::Removed => base
+            .bg(app.theme.removed)
+            .fg(app.theme.removed_text)
+            .add_modifier(Modifier::CROSSED_OUT),
+        Change::Changed => base.bg(app.theme.changed),
+        Change::Same => base,
+    }
+}
+
+/// One line of a changed cell showing both texts, over what was drawn: the old text struck
+/// out, the arrow dim, the new text green. `at` is where the text starts, `left` the padding
+/// before it and `room` the cells it may take.
+fn draw_halves(
+    buf: &mut Buffer,
+    app: &App,
+    (x, y): (u16, u16),
+    (left, room): (usize, usize),
+    pieces: &[(Part, String)],
+    style: Style,
+) {
+    let mut offset = left;
+    for (part, text) in pieces {
+        if offset >= room {
+            break;
+        }
+        let part_style = match part {
+            Part::Old => style
+                .fg(app.theme.removed_text)
+                .add_modifier(Modifier::CROSSED_OUT),
+            Part::Arrow => style.add_modifier(Modifier::DIM),
+            Part::New => style.fg(app.theme.added_text),
+        };
+        let at = x + u16::try_from(offset).unwrap_or(u16::MAX);
+        buf.set_stringn(at, y, text, room - offset, part_style);
+        offset += wrap::width(text);
+    }
+}
+
+/// Rows a patch leaves out: a dotted line across, saying how many.
+fn draw_gap(buf: &mut Buffer, app: &App, columns: &[Placed], place: &RowPlace, skipped: usize) {
+    let dim = Style::new().fg(Color::DarkGray);
+    let number_style = if place.row == app.cursor.0 {
+        active_name(app)
+    } else {
+        NAMES
+    };
+    let digits = usize::from(place.gutter - 3);
+    for line in 0..place.height {
+        let y = place.y + line;
+        let label = if line == 0 { "⋯" } else { "" };
+        buf.set_string(place.x, y, format!(" {label:>digits$} "), number_style);
+        buf.set_string(place.x + place.gutter - 1, y, "┊", GRID);
+    }
+    let Some(first) = columns.first() else { return };
+    let right = columns.last().map_or(first.x, |c| c.x + c.width);
+    let width = usize::from(right - first.x);
+    let text = match skipped {
+        0 => " ⋯ ".to_owned(),
+        1 => " ⋯ 1 row the same ⋯ ".to_owned(),
+        n => format!(" ⋯ {n} rows the same ⋯ "),
+    };
+    let line = format!("{text:┄^width$}");
+    buf.set_stringn(first.x, place.y, &line, width, dim);
+    for placed in columns {
+        if (placed.column, place.row) == (app.cursor.1, app.cursor.0) {
+            buf.set_style(
+                Rect::new(placed.x, place.y, placed.width.saturating_sub(1), 1),
+                CURSOR,
+            );
         }
     }
 }
@@ -472,10 +690,9 @@ fn draw_status(buf: &mut Buffer, app: &App, area: Rect) -> Option<Position> {
         .map(|summary| format!("{}  ", summary.label()))
         .unwrap_or_default();
     let right = format!(
-        "{:>6}  {summary}{size}{}{}  {}/{}  {}/{} ",
+        "{:>6}  {summary}{size}{}  {}/{}  {}/{} ",
         app.pending_keys(),
-        column_name(column),
-        row + 1,
+        app.cell_name(),
         row + 1,
         app.sheet.rows(),
         column + 1,
@@ -685,6 +902,55 @@ mod tests {
         let text = lines.join("\n");
         assert_eq!(app.mode, Mode::Peek { scroll: 2 });
         assert!(text.contains("word30") && text.contains("3–5/5"), "{text}");
+    }
+
+    #[test]
+    fn a_diff_marks_its_rows_and_shows_old_and_new() {
+        let sheet = |t: &str| Sheet::parse(t.as_bytes(), b',').unwrap();
+        let comparison = crate::diff::Comparison::new(
+            sheet("id,name\n1,Ana\n2,Bia\n"),
+            sheet("id,name,email\n1,Anna,a@x\n3,Caio,c@x\n"),
+            &crate::diff::Options {
+                header: true,
+                key: None,
+            },
+        )
+        .unwrap();
+        let view = crate::diffview::DiffView::new(comparison);
+        let mut app = App::with_diff(view, Limits::default(), "d".into());
+        let mut terminal = Terminal::new(TestBackend::new(60, 10)).unwrap();
+        terminal.draw(|f| draw(f, &mut app)).unwrap();
+        let buffer = terminal.backend().buffer().clone();
+        let lines: Vec<String> = (0..10)
+            .map(|y| {
+                (0..60)
+                    .map(|x| buffer[(x, y)].symbol().to_owned())
+                    .collect()
+            })
+            .collect();
+        let text = lines.join("\n");
+        assert!(lines[1].contains("+C"), "{text}");
+        assert!(
+            lines[4].starts_with('~') && lines[4].contains("Ana → Anna"),
+            "{text}"
+        );
+        assert!(
+            lines[5].starts_with('-') && lines[5].contains("Bia"),
+            "{text}"
+        );
+        assert!(
+            lines[6].starts_with('+') && lines[6].contains("Caio"),
+            "{text}"
+        );
+        // The old text is struck out, the new one is not.
+        let x = u16::try_from(lines[4].find("Ana").unwrap()).unwrap();
+        let x = u16::try_from(lines[4][..usize::from(x)].chars().count()).unwrap();
+        assert!(buffer[(x, 4)].modifier.contains(Modifier::CROSSED_OUT));
+        let y = u16::try_from(lines[4].chars().position(|c| c == 'n').unwrap()).unwrap();
+        assert!(
+            !buffer[(y + 2, 4)].modifier.contains(Modifier::CROSSED_OUT),
+            "{text}"
+        );
     }
 
     #[test]

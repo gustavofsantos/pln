@@ -11,6 +11,9 @@ use ratatui::style::Color;
 const DARKEN: f32 = 0.07;
 /// How far the stripe moves from the background toward white (dark themes).
 const LIGHTEN: f32 = 0.08;
+/// How far the backgrounds of a diff move from the background toward green, red or yellow.
+const TINT_LIGHT: f32 = 0.22;
+const TINT_DARK: f32 = 0.25;
 /// How long to wait for the terminal to tell its background; one that cannot answer is
 /// usually detected sooner.
 const QUERY_TIMEOUT: std::time::Duration = std::time::Duration::from_millis(250);
@@ -44,6 +47,15 @@ pub struct Theme {
     /// The cursor's cell name, row number and column name: the terminal's own yellow on a
     /// dark background; on a light one, where yellow fades, a dark amber.
     pub accent: Color,
+    /// The backgrounds of rows and cells a diff added, removed and changed: the background
+    /// tinted green, red and yellow.
+    pub added: Color,
+    pub removed: Color,
+    pub changed: Color,
+    /// The text of what a diff added and removed, where a background alone would not tell:
+    /// the old and new halves of a changed cell, and the marks.
+    pub added_text: Color,
+    pub removed_text: Color,
 }
 
 impl Default for Theme {
@@ -53,6 +65,11 @@ impl Default for Theme {
         Self {
             stripe: Color::Indexed(235),
             accent: Color::Yellow,
+            added: Color::Indexed(22),
+            removed: Color::Indexed(52),
+            changed: Color::Indexed(58),
+            added_text: Color::Indexed(114),
+            removed_text: Color::Indexed(210),
         }
     }
 }
@@ -66,6 +83,15 @@ impl Theme {
         } else {
             mix(background, (255, 255, 255), LIGHTEN)
         };
+        let tint = |color: (u8, u8, u8)| {
+            let (r, g, b) = mix(
+                background,
+                color,
+                if light { TINT_LIGHT } else { TINT_DARK },
+            );
+            Color::Rgb(r, g, b)
+        };
+        let rgb = |(r, g, b): (u8, u8, u8)| Color::Rgb(r, g, b);
         Self {
             stripe: Color::Rgb(stripe.0, stripe.1, stripe.2),
             accent: if light {
@@ -73,6 +99,15 @@ impl Theme {
             } else {
                 Color::Yellow
             },
+            added: tint((40, 200, 60)),
+            removed: tint((230, 40, 40)),
+            changed: tint((230, 190, 0)),
+            added_text: rgb(if light { (0, 120, 30) } else { (120, 220, 120) }),
+            removed_text: rgb(if light {
+                (190, 20, 20)
+            } else {
+                (255, 120, 120)
+            }),
         }
     }
 
