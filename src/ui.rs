@@ -1,12 +1,13 @@
 //! Drawing the sheet. The screen, top to bottom: the cell bar (the cursor's cell and its whole
-//! text), the column names, the frozen header row, the rows, and the status line.
+//! text), the column names, the frozen header row, the rows, and the status line. In Peek
+//! mode a window over the rows shows the cursor's cell whole.
 
 use ratatui::Frame;
 use ratatui::buffer::Buffer;
 use ratatui::layout::{Position, Rect};
 use ratatui::style::{Color, Modifier, Style};
 
-use crate::app::{App, Hits, Mode, Viewport};
+use crate::app::{App, Hits, Mode, PeekPage, Viewport};
 use crate::keys::VisualKind;
 use crate::search::Query;
 use crate::sheet::column_name;
@@ -19,6 +20,10 @@ const CURSOR: Style = Style::new().add_modifier(Modifier::REVERSED);
 const MATCH: Style = Style::new().fg(Color::Black).bg(Color::Yellow);
 /// Selected cells in Visual mode.
 const SELECTED: Style = Style::new().fg(Color::White).bg(Color::Indexed(24));
+/// The widest the text in the Peek window gets: a comfortable line to read.
+const PEEK_WIDTH: usize = 76;
+/// The narrowest the Peek window gets, so its title and position fit.
+const PEEK_MIN_WIDTH: usize = 30;
 
 pub fn draw(frame: &mut Frame, app: &mut App) {
     let area = frame.area();
@@ -99,6 +104,19 @@ pub fn draw(frame: &mut Frame, app: &mut App) {
     }
     app.hits = hits;
 
+    // Drawn over the rows, under the status line.
+    if let Mode::Peek { scroll } = app.mode {
+        // Between the cell bar and the status line.
+        let room = Rect {
+            y: area.y + 1,
+            height: area.height - 2,
+            ..area
+        };
+        let (page, scroll) = draw_peek(buf, app, room, scroll, query.as_ref());
+        app.peek_page = page;
+        app.mode = Mode::Peek { scroll };
+    }
+
     let status = Rect {
         y: area.bottom() - 1,
         height: 1,
@@ -107,6 +125,101 @@ pub fn draw(frame: &mut Frame, app: &mut App) {
     if let Some(cursor) = draw_status(buf, app, status) {
         frame.set_cursor_position(cursor);
     }
+}
+
+/// The Peek window: the cursor's cell whole, wrapped to the window and scrolled `scroll`
+/// lines, centered in `room`. Returns the size of the text and the scroll, kept within it.
+fn draw_peek(
+    buf: &mut Buffer,
+    app: &App,
+    room: Rect,
+    scroll: usize,
+    query: Option<&Query>,
+) -> (PeekPage, usize) {
+    let (row, column) = app.cursor;
+    let text = app.sheet.cell(row, column);
+    // A border and a blank on each side, and a margin around the window.
+    let most = usize::from(room.width.saturating_sub(8)).max(1);
+    let width = most.min(PEEK_WIDTH);
+    let lines = if text.is_empty() {
+        Vec::new()
+    } else {
+        wrap::wrap(text, width)
+    };
+    let widest = lines.iter().map(|l| wrap::width(l)).max().unwrap_or(0);
+    let width = widest.max(PEEK_MIN_WIDTH).min(most);
+    let tallest = usize::from(room.height.saturating_sub(4)).max(1);
+    let shown = lines.len().clamp(1, tallest);
+    let page = PeekPage {
+        lines: lines.len(),
+        shown,
+    };
+    let scroll = scroll.min(page.max_scroll());
+
+    let outer_width = u16::try_from(width + 4).unwrap_or(u16::MAX).min(room.width);
+    let outer_height = u16::try_from(shown + 2)
+        .unwrap_or(u16::MAX)
+        .min(room.height);
+    let x = room.x + (room.width - outer_width) / 2;
+    let y = room.y + (room.height - outer_height) / 2;
+    let right = x + outer_width - 1;
+    let border = Style::new().fg(app.theme.accent);
+
+    // The title: the cell's name, and its column's header.
+    let mut title = format!("{}{}", column_name(column), row + 1);
+    if app.header && row > 0 {
+        let header = app.sheet.cell(0, column);
+        if !header.is_empty() {
+            title = format!("{title} · {}", header.replace(['\n', '\r', '\t'], " "));
+        }
+    }
+    let title = format!(" {} ", wrap::truncate(&title, width.saturating_sub(2)));
+    let top = format!("╭─{title}{}╮", "─".repeat(width + 1 - wrap::width(&title)));
+    buf.set_string(x, y, &top, border);
+    buf.set_string(x + 2, y, &title, active_name(app));
+
+    for line in 0..shown {
+        let ly = y + 1 + u16::try_from(line).unwrap_or(u16::MAX);
+        buf.set_string(x, ly, "│", border);
+        buf.set_string(x + 1, ly, " ".repeat(width + 2), Style::new());
+        buf.set_string(right, ly, "│", border);
+        let tx = x + 2;
+        match lines.get(scroll + line) {
+            Some(content) => {
+                buf.set_stringn(tx, ly, content, width, Style::new());
+                if let Some(query) = query {
+                    for (start, end) in query.ranges(content) {
+                        let offset = wrap::width(&content[..start]);
+                        let at = tx + u16::try_from(offset).unwrap_or(u16::MAX);
+                        buf.set_stringn(at, ly, &content[start..end], width - offset, MATCH);
+                    }
+                }
+            }
+            None if lines.is_empty() => {
+                buf.set_string(tx, ly, "(empty)", NAMES);
+            }
+            None => {}
+        }
+    }
+
+    // The bottom: where the text is, when it does not fit, and how to close.
+    let position = if page.lines > shown {
+        format!(" {}–{}/{} ", scroll + 1, scroll + shown, page.lines)
+    } else {
+        String::new()
+    };
+    let hint = " q ";
+    let fill = (width + 2).saturating_sub(wrap::width(&position) + wrap::width(hint) + 1);
+    let bottom = format!("╰{}{}{}─╯", "─".repeat(fill), position, hint);
+    let by = y + outer_height - 1;
+    buf.set_stringn(x, by, &bottom, usize::from(outer_width), border);
+    buf.set_string(
+        x + 1 + u16::try_from(fill).unwrap_or(0),
+        by,
+        format!("{position}{hint}"),
+        NAMES,
+    );
+    (page, scroll)
 }
 
 /// Where a column is drawn: its first cell and how many cells show (the last may be cut).
@@ -328,11 +441,12 @@ fn draw_status(buf: &mut Buffer, app: &App, area: Rect) -> Option<Position> {
             return Some(draw_input(buf, area, &line));
         }
         Mode::CommandLine { input } => return Some(draw_input(buf, area, &format!(":{input}"))),
-        Mode::Normal => {}
+        Mode::Normal | Mode::Peek { .. } => {}
     }
     let (label, color) = match app.visual.map(|v| v.kind) {
         Some(VisualKind::Block) => ("VISUAL BLOCK", Color::Magenta),
         Some(VisualKind::Rows) => ("VISUAL ROWS", Color::Magenta),
+        _ if matches!(app.mode, Mode::Peek { .. }) => (app.mode.label(), Color::Cyan),
         None => (app.mode.label(), Color::Green),
     };
     let mode = format!(" {label} ");
@@ -517,6 +631,60 @@ mod tests {
         assert_eq!(bar(&lines[0]), bar(&lines[2]), "{lines:#?}");
         assert_eq!(bar(&lines[0]), bar(&lines[3]), "{lines:#?}");
         assert!(lines[0].contains("A2 │"), "{lines:#?}");
+    }
+
+    fn draw_lines(app: &mut App, width: u16, height: u16) -> Vec<String> {
+        let mut terminal = Terminal::new(TestBackend::new(width, height)).unwrap();
+        terminal.draw(|f| draw(f, app)).unwrap();
+        let buffer = terminal.backend().buffer().clone();
+        (0..height)
+            .map(|y| {
+                (0..width)
+                    .map(|x| buffer[(x, y)].symbol().to_owned())
+                    .collect::<String>()
+            })
+            .collect()
+    }
+
+    #[test]
+    fn peek_shows_the_whole_cell_and_scrolls() {
+        let note = (1..=30)
+            .map(|i| format!("word{i:02}"))
+            .collect::<Vec<_>>()
+            .join(" ");
+        let csv = format!("name,notes\nAna,\"{note}\"\n");
+        let (_, mut app) = screen(
+            &csv,
+            50,
+            12,
+            Limits {
+                max_width: 10,
+                max_lines: 2,
+            },
+        );
+        app.cursor = (1, 1);
+        app.mode = Mode::Peek { scroll: 0 };
+        let lines = draw_lines(&mut app, 50, 12);
+        let text = lines.join("\n");
+        assert!(text.contains("B2 · notes"), "{text}");
+        assert!(text.contains("word01"), "{text}");
+        assert!(lines[11].contains("PEEK"), "{text}");
+        // 30 words of 6 cells and a blank, in 42 cells: 6 a line, 5 lines, which fit.
+        let page = app.peek_page;
+        assert_eq!((page.lines, page.shown), (5, 5), "{text}");
+        assert!(text.contains("word30"), "{text}");
+
+        // On a shorter screen it scrolls, and says where it is.
+        let lines = draw_lines(&mut app, 50, 9);
+        let text = lines.join("\n");
+        assert_eq!(app.peek_page.shown, 3, "{text}");
+        assert!(text.contains("1–3/5"), "{text}");
+        assert!(!text.contains("word30"), "{text}");
+        app.mode = Mode::Peek { scroll: 99 };
+        let lines = draw_lines(&mut app, 50, 9);
+        let text = lines.join("\n");
+        assert_eq!(app.mode, Mode::Peek { scroll: 2 });
+        assert!(text.contains("word30") && text.contains("3–5/5"), "{text}");
     }
 
     #[test]

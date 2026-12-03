@@ -19,7 +19,7 @@ and the first row kept on screen as a header. Each column is as wide as its wide
 to a maximum (`--max-width`, 30 by default). Longer text wraps inside its cell, and the row
 grows to fit its tallest cell (up to `--max-lines`, 8 by default; a cell cut short ends with
 `…`), so the grid always lines up. Numbers are right-aligned. The line at the top shows the
-cell under the cursor and its whole text.
+cell under the cursor and its whole text; `K` opens the cell in a window to read all of it.
 
 ## Install
 
@@ -89,6 +89,21 @@ the **Command** line. A count goes before a command (`10j`, `5G`).
 The search is plain text in every cell. It ignores case unless the text has an upper-case
 letter (vim's `smartcase`). Matches are highlighted.
 
+### Reading a cell (Peek mode)
+
+A long cell (a note, a description) is cut in the grid and squeezed into one line in the cell
+bar. `K` opens the cursor's cell in a window over the grid, its whole text wrapped to about 76
+columns and its line breaks kept, with the cell's name and its column's header on top. In
+**PEEK** mode:
+
+| Keys | Does |
+|---|---|
+| `j` / `k`, arrows, `Ctrl-d` / `Ctrl-u`, `Ctrl-f` / `Ctrl-b`, `g` / `G`, mouse wheel | scroll the text, when it is taller than the window |
+| `]` / `[` | open the cell below / above (read down a column of notes) |
+| `l` / `h`, `Tab` / `Shift-Tab` | open the cell right / left |
+| `y` | yank the cell |
+| `q`, `Esc`, `K`, `Enter` | close the window |
+
 ### Yanking
 
 Yanked text goes to the system clipboard through OSC 52, which most terminals (and tmux with
@@ -131,6 +146,7 @@ block; `V G :w rest.csv` writes the rows from the cursor to the end to a file.
 | Keys | Does |
 |---|---|
 | `q`, `:q`, `ZZ` | quit |
+| `K` | open the cell in a window to read it whole (see Peek mode) |
 | `Ctrl-g` | show the file, its size and the cursor's cell |
 | `Ctrl-l` | redraw the screen |
 

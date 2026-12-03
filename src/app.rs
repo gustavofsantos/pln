@@ -23,6 +23,11 @@ pub enum Mode {
     CommandLine {
         input: String,
     },
+    /// `K`: the cursor's cell open in a window over the grid, its whole text wrapped to be
+    /// read, `scroll` lines down.
+    Peek {
+        scroll: usize,
+    },
 }
 
 /// A selection in Visual mode: its kind and the cell where it started. The cursor is the
@@ -42,6 +47,7 @@ impl Mode {
             Mode::Normal => "NORMAL",
             Mode::Search { .. } => "SEARCH",
             Mode::CommandLine { .. } => "COMMAND",
+            Mode::Peek { .. } => "PEEK",
         }
     }
 }
@@ -120,6 +126,24 @@ pub struct App {
     summary: std::cell::RefCell<Option<(Rect, crate::number::Summary)>>,
     /// Colors derived from the terminal's background.
     pub theme: crate::theme::Theme,
+    /// In Peek mode, the lines of the cell's text and how many show, set by each draw.
+    pub peek_page: PeekPage,
+}
+
+/// The size of the text in the Peek window, set by each draw.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct PeekPage {
+    /// Lines of the cell's text, wrapped to the window.
+    pub lines: usize,
+    /// Lines that show at once.
+    pub shown: usize,
+}
+
+impl PeekPage {
+    /// The furthest the text scrolls: its last line at the bottom of the window.
+    pub fn max_scroll(self) -> usize {
+        self.lines.saturating_sub(self.shown)
+    }
 }
 
 impl App {
@@ -149,6 +173,7 @@ impl App {
             last_visual: None,
             summary: std::cell::RefCell::new(None),
             theme: crate::theme::Theme::default(),
+            peek_page: PeekPage::default(),
         }
     }
 
@@ -185,7 +210,7 @@ impl App {
         let Some(key) = Key::from_event(event) else {
             return;
         };
-        if self.mode == Mode::Normal {
+        if matches!(self.mode, Mode::Normal | Mode::Peek { .. }) {
             self.message = None;
         }
         match self.mode.clone() {
@@ -212,12 +237,68 @@ impl App {
             }
             Mode::Search { direction, input } => self.search_key(key, direction, input),
             Mode::CommandLine { input } => self.command_line_key(key, input),
+            Mode::Peek { scroll } => self.peek_key(key, scroll),
         }
+    }
+
+    /// Keys in Peek mode: scroll the text, move to another cell, yank, close.
+    fn peek_key(&mut self, key: Key, scroll: usize) {
+        let page = self.peek_page;
+        let half = (page.shown / 2).max(1);
+        let full = page.shown.saturating_sub(1).max(1);
+        let scroll = scroll.min(page.max_scroll());
+        let scroll = match key {
+            Key::Esc | Key::Ctrl('c') | Key::Char('q' | 'K') | Key::Enter => {
+                self.mode = Mode::Normal;
+                return;
+            }
+            Key::Char('j') | Key::Down | Key::Ctrl('e' | 'n') => scroll + 1,
+            Key::Char('k') | Key::Up | Key::Ctrl('y' | 'p') => scroll.saturating_sub(1),
+            Key::Ctrl('d') => scroll + half,
+            Key::Ctrl('u') => scroll.saturating_sub(half),
+            Key::Ctrl('f') | Key::PageDown | Key::Char(' ') => scroll + full,
+            Key::Ctrl('b') | Key::PageUp => scroll.saturating_sub(full),
+            Key::Char('g') | Key::Home => 0,
+            Key::Char('G') | Key::End => page.max_scroll(),
+            Key::Char(']' | 'l' | '[' | 'h') | Key::Tab | Key::BackTab => {
+                let (row, column) = self.cursor;
+                self.cursor = match key {
+                    Key::Char(']') => ((row + 1).min(self.last_row()), column),
+                    Key::Char('[') => (row.saturating_sub(1), column),
+                    Key::Char('l') | Key::Tab => (row, (column + 1).min(self.last_column())),
+                    _ => (row, column.saturating_sub(1)),
+                };
+                self.ensure_visible();
+                0
+            }
+            Key::Char('y') => {
+                let (row, column) = self.cursor;
+                self.clipboard = Some(self.sheet.cell(row, column).to_owned());
+                self.say(format!("Yanked {}", describe((row, row), (column, column))));
+                scroll
+            }
+            _ => scroll,
+        };
+        self.mode = Mode::Peek {
+            scroll: scroll.min(page.max_scroll()),
+        };
     }
 
     pub fn mouse(&mut self, event: MouseEvent) {
         const WHEEL_ROWS: usize = 3;
         let sideways = event.modifiers.contains(KeyModifiers::SHIFT);
+        if let Mode::Peek { scroll } = self.mode {
+            // The wheel scrolls the text in the window; the grid under it stays.
+            let scroll = match event.kind {
+                MouseEventKind::ScrollDown => scroll + WHEEL_ROWS,
+                MouseEventKind::ScrollUp => scroll.saturating_sub(WHEEL_ROWS),
+                _ => return,
+            };
+            self.mode = Mode::Peek {
+                scroll: scroll.min(self.peek_page.max_scroll()),
+            };
+            return;
+        }
         match event.kind {
             MouseEventKind::ScrollDown if sideways => self.scroll(Scroll::ColumnRight, Some(1)),
             MouseEventKind::ScrollUp if sideways => self.scroll(Scroll::ColumnLeft, Some(1)),
@@ -441,6 +522,7 @@ impl App {
             }
             Command::Quit => self.quit = true,
             Command::Redraw => self.redraw = true,
+            Command::Peek => self.mode = Mode::Peek { scroll: 0 },
             Command::Visual(kind) => match self.visual {
                 Some(visual) if visual.kind == kind => self.leave_visual(),
                 Some(visual) => self.visual = Some(Visual { kind, ..visual }),
@@ -1057,6 +1139,59 @@ mod tests {
 
     fn ctrl(app: &mut App, c: char) {
         app.key(KeyEvent::new(KeyCode::Char(c), KeyModifiers::CONTROL));
+    }
+
+    #[test]
+    fn k_opens_the_cell_to_read_and_scrolls_within_its_text() {
+        let mut app = app_with(5, 3, true);
+        press(&mut app, "K");
+        assert_eq!(app.mode, Mode::Peek { scroll: 0 });
+        assert_eq!(app.mode.label(), "PEEK");
+        // As a draw would set it: 20 lines, 5 on screen.
+        app.peek_page = PeekPage {
+            lines: 20,
+            shown: 5,
+        };
+        press(&mut app, "jjj");
+        assert_eq!(app.mode, Mode::Peek { scroll: 3 });
+        press(&mut app, "k");
+        assert_eq!(app.mode, Mode::Peek { scroll: 2 });
+        press(&mut app, "G");
+        assert_eq!(app.mode, Mode::Peek { scroll: 15 });
+        press(&mut app, "j");
+        assert_eq!(app.mode, Mode::Peek { scroll: 15 });
+        ctrl(&mut app, 'u');
+        assert_eq!(app.mode, Mode::Peek { scroll: 13 });
+        press(&mut app, "g");
+        assert_eq!(app.mode, Mode::Peek { scroll: 0 });
+        press(&mut app, "q");
+        assert_eq!(app.mode, Mode::Normal);
+        press(&mut app, "K\u{1b}");
+        assert_eq!(app.mode, Mode::Normal);
+        press(&mut app, "KK");
+        assert_eq!(app.mode, Mode::Normal);
+    }
+
+    #[test]
+    fn peek_moves_between_cells_and_yanks() {
+        let mut app = app_with(5, 3, true);
+        press(&mut app, "K");
+        app.peek_page = PeekPage {
+            lines: 20,
+            shown: 5,
+        };
+        press(&mut app, "jj]");
+        // The next row's cell opens at its start.
+        assert_eq!(app.cursor, (2, 0));
+        assert_eq!(app.mode, Mode::Peek { scroll: 0 });
+        press(&mut app, "l");
+        assert_eq!(app.cursor, (2, 1));
+        press(&mut app, "[h");
+        assert_eq!(app.cursor, (1, 0));
+        press(&mut app, "y");
+        assert_eq!(app.clipboard.as_deref(), Some("r1c0"));
+        assert!(matches!(app.mode, Mode::Peek { .. }));
+        assert_eq!(app.message.as_ref().unwrap().text, "Yanked cell A2");
     }
 
     #[test]

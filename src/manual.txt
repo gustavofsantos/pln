@@ -16,8 +16,8 @@ DESCRIPTION
     and never writes it.
 
     It is modal, like vim. NORMAL mode reads commands, VISUAL mode
-    selects cells, SEARCH mode reads a search after / or ?, and COMMAND
-    mode reads a command after :.
+    selects cells, PEEK mode shows one cell whole, SEARCH mode reads a
+    search after / or ?, and COMMAND mode reads a command after :.
 
     `pln manual` prints this manual. Read it with a pager:
 
@@ -67,7 +67,8 @@ THE SCREEN
 
     Cell bar
         The name of the cell under the cursor (B12) and its whole text,
-        line breaks shown as ↵. Use it to read a cell that is cut short.
+        line breaks shown as ↵. Use it to read a cell that is cut short;
+        K opens a cell too long for it (see PEEK MODE).
 
     Column names
         A, B, ... Z, AA, AB, ... The cursor's column is highlighted.
@@ -177,6 +178,8 @@ NORMAL MODE
     See VISUAL MODE.
 
   Other
+    K                      Open the cursor's cell in a window to read
+                           its whole text. See PEEK MODE.
     :                      Open COMMAND mode.
     q  ZZ  ZQ              Quit.
     Ctrl-g                 Show the file, its size and the cursor's cell.
@@ -248,6 +251,26 @@ VISUAL MODE
     as in 3,5 or 1.5. A lone 1.234 is one point two three four. Dates
     such as 2026-08-17 are text. Cells holding a number are aligned to
     the right.
+
+PEEK MODE
+    K opens the cursor's cell in a window over the rows: its whole text,
+    wrapped between words to at most 76 columns, its line breaks kept.
+    On top are the cell's name and its column's header (B12 · notes).
+    When the text is taller than the window, it scrolls, and the bottom
+    of the window shows which lines are on screen (1–20/45). Matches of
+    the last search are highlighted.
+
+    j  k  Down  Up         Scroll one line.
+    Ctrl-d  Ctrl-u         Scroll half a window.
+    Ctrl-f  Ctrl-b  Space  Scroll a window.
+    g  G  Home  End        Go to the start, the end of the text.
+    ]  [                   Open the cell below, above: to read a column
+                           of notes one after another.
+    l  h  Tab  Shift-Tab   Open the cell right, left.
+    y                      Yank the cell to the clipboard.
+    q  Esc  K  Enter       Close the window.
+
+    The mouse wheel scrolls the text.
 
 SEARCH MODE
     / and ? open a line at the bottom of the screen. As you type, the

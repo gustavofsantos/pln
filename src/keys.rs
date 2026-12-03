@@ -182,6 +182,8 @@ pub enum Command {
     Redraw,
     /// `Ctrl-g`: say where the cursor is.
     ShowPosition,
+    /// `K`: open the cursor's cell in a window, to read its whole text.
+    Peek,
     /// `v`, `Ctrl-v`, `V`: start Visual mode, or in Visual mode switch its kind (the same kind
     /// again leaves it).
     Visual(VisualKind),
@@ -428,6 +430,7 @@ fn simple(keys: &[Key], count: Option<usize>) -> Parse {
         Key::Ctrl('b') | Key::PageUp => scroll(Scroll::PageUp),
         Key::Ctrl('l') => one(Command::Redraw),
         Key::Ctrl('g') => one(Command::ShowPosition),
+        Key::Char('K') => one(Command::Peek),
         Key::Char('/') => one(Command::SearchForward),
         Key::Char('?') => one(Command::SearchBackward),
         Key::Char('*') => one(Command::SearchCellForward),
